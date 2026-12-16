@@ -168,8 +168,8 @@ is also a network boundary, so a Codex graph halts at its first node that
 pushes or calls `gh`. A `workspace-write` (or read-only) Codex node cannot
 commit either, because that sandbox keeps `.git` read-only, so its work stays
 uncommitted ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)). Go builds and tests
-do work there, because the engine sets GOCACHE and GOTMPDIR inside the
-workspace. Codex does
+do work in a `workspace-write` node, because the engine sets GOCACHE and
+GOTMPDIR inside its workspace. Codex does
 not report USD or implement Claude's `agent:` selector, so `agent:` and
 `--max-goal-budget-usd` are rejected before a Codex run spends anything; the
 ledger labels its USD cost `unknown` rather than inventing `$0`. A

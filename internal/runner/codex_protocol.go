@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -122,7 +123,7 @@ const codexGoDir = ".oh-my-graph-go"
 // directories and a danger-full-access node can already reach the defaults,
 // so neither gets anything here. Any failure is returned naming the path, and
 // the node fails rather than spawning without the variables.
-func (codexProtocol) prepareChildEnv(spec NodeInvocation) ([]string, error) {
+func (codexProtocol) prepareChildEnv(spec NodeInvocation) (env []string, err error) {
 	if CodexSandbox(spec.PermissionMode) != "workspace-write" {
 		return nil, nil
 	}
@@ -138,7 +139,11 @@ func (codexProtocol) prepareChildEnv(spec NodeInvocation) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("codex run: create Go directory %s: %w", goDir, err)
 	}
-	defer root.Close()
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && err == nil {
+			env, err = nil, fmt.Errorf("codex run: close %s: %w", cwd, closeErr)
+		}
+	}()
 	for _, rel := range []string{codexGoDir, filepath.Join(codexGoDir, "cache"), filepath.Join(codexGoDir, "tmp")} {
 		if err := ensureGoDir(root, rel); err != nil {
 			return nil, fmt.Errorf("codex run: create Go directory %s: %w", filepath.Join(cwd, rel), err)
@@ -202,7 +207,14 @@ func ensureGoIgnore(root *os.Root, rel string) error {
 	case !info.Mode().IsRegular():
 		return fmt.Errorf("exists and is not a regular file (mode %s)", info.Mode())
 	}
-	content, err := root.ReadFile(rel)
+	f, err := root.Open(rel)
+	if err != nil {
+		return err
+	}
+	content, err := io.ReadAll(io.LimitReader(f, int64(len(codexGoIgnore))+1))
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		return err
 	}

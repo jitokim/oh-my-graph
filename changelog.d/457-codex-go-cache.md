@@ -11,6 +11,6 @@
   created fails naming the path. If any of these paths is a symlink the engine
   refuses it and fails the node, so a node cannot redirect the engine's writes
   outside the workspace. `read-only` and `danger-full-access` Codex
-  nodes and every Claude node are unchanged. A Codex node still cannot commit;
-  that half of #457 stays open.
+  nodes and every Claude node are unchanged. A `workspace-write` or `read-only`
+  Codex node still cannot commit; that half of #457 stays open.
   ([#457](https://github.com/jitokim/oh-my-graph/issues/457))

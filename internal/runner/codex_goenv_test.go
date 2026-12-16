@@ -342,8 +342,8 @@ func TestCodexWorkspaceWrite_NoSymlinkExistingSetupIsReused(t *testing.T) {
 	if !info.ModTime().Equal(old) {
 		t.Errorf(".gitignore was rewritten (mtime %v, want %v)", info.ModTime(), old)
 	}
-	if got, _ := os.ReadFile(ignore); string(got) != "*\n" {
-		t.Errorf(".gitignore = %q, want %q", got, "*\n")
+	if got, err := os.ReadFile(ignore); err != nil || string(got) != "*\n" {
+		t.Errorf(".gitignore = %q (err %v), want %q", got, err, "*\n")
 	}
 }
 
