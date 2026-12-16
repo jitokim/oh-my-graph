@@ -2,7 +2,9 @@ package runner
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,6 +110,14 @@ const codexGoDir = ".oh-my-graph-go"
 // nothing touches `.git` and no process is started. The cache starts empty in
 // every working directory, so a node's first build is a cold one.
 //
+// This runs in the engine, outside the sandbox, on paths an earlier node or
+// the repository itself controls. So everything under the working directory
+// goes through an os.Root opened on it, and each of the four paths is Lstat-ed
+// parent first and refused if it is a symlink — even one pointing inside the
+// workspace — or the wrong kind of file: a node cannot redirect the engine's
+// writes outside the workspace. A missing directory is created one level at a
+// time, and an existing `.gitignore` already holding `*` is left untouched.
+//
 // The sandbox itself is unchanged: a read-only node cannot write the
 // directories and a danger-full-access node can already reach the defaults,
 // so neither gets anything here. Any failure is returned naming the path, and
@@ -120,19 +130,96 @@ func (codexProtocol) prepareChildEnv(spec NodeInvocation) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("codex run: resolve working directory %q for the Go cache: %w", spec.Cwd, err)
 	}
-	root := filepath.Join(cwd, codexGoDir)
-	cache := filepath.Join(root, "cache")
-	tmp := filepath.Join(root, "tmp")
-	for _, dir := range []string{cache, tmp} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("codex run: create Go directory %s: %w", dir, err)
+	goDir := filepath.Join(cwd, codexGoDir)
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		return nil, fmt.Errorf("codex run: create Go directory %s: %w", goDir, err)
+	}
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		return nil, fmt.Errorf("codex run: create Go directory %s: %w", goDir, err)
+	}
+	defer root.Close()
+	for _, rel := range []string{codexGoDir, filepath.Join(codexGoDir, "cache"), filepath.Join(codexGoDir, "tmp")} {
+		if err := ensureGoDir(root, rel); err != nil {
+			return nil, fmt.Errorf("codex run: create Go directory %s: %w", filepath.Join(cwd, rel), err)
 		}
 	}
-	ignore := filepath.Join(root, ".gitignore")
-	if err := os.WriteFile(ignore, []byte("*\n"), 0o644); err != nil {
-		return nil, fmt.Errorf("codex run: write %s: %w", ignore, err)
+	ignore := filepath.Join(codexGoDir, ".gitignore")
+	if err := ensureGoIgnore(root, ignore); err != nil {
+		return nil, fmt.Errorf("codex run: write %s: %w", filepath.Join(cwd, ignore), err)
 	}
-	return []string{"GOCACHE=" + cache, "GOTMPDIR=" + tmp}, nil
+	return []string{"GOCACHE=" + filepath.Join(goDir, "cache"), "GOTMPDIR=" + filepath.Join(goDir, "tmp")}, nil
+}
+
+// ensureGoDir makes rel a real directory under root: an existing directory is
+// kept, a missing one is created (its parent already checked), and a symlink
+// or non-directory is refused without being followed.
+func ensureGoDir(root *os.Root, rel string) error {
+	info, err := root.Lstat(rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = root.Mkdir(rel, 0o755)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		info, err = root.Lstat(rel)
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case info.Mode()&fs.ModeSymlink != 0:
+		return errors.New("refusing a symlink")
+	case !info.IsDir():
+		return fmt.Errorf("exists and is not a directory (mode %s)", info.Mode())
+	}
+	return nil
+}
+
+// codexGoIgnore is the .gitignore content that makes git ignore the Go
+// directory and everything in it, itself included.
+const codexGoIgnore = "*\n"
+
+// ensureGoIgnore makes rel a regular file under root holding codexGoIgnore. A
+// missing file is created exclusively, which does not follow a symlink put
+// there since the Lstat; a file already holding it is left untouched; any
+// other regular file is rewritten; a symlink or non-regular file is refused.
+func ensureGoIgnore(root *os.Root, rel string) error {
+	info, err := root.Lstat(rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return writeGoIgnore(root, rel, os.O_CREATE|os.O_EXCL)
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case info.Mode()&fs.ModeSymlink != 0:
+		return errors.New("refusing a symlink")
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("exists and is not a regular file (mode %s)", info.Mode())
+	}
+	content, err := root.ReadFile(rel)
+	if err != nil {
+		return err
+	}
+	if string(content) == codexGoIgnore {
+		return nil
+	}
+	return writeGoIgnore(root, rel, os.O_TRUNC)
+}
+
+func writeGoIgnore(root *os.Root, rel string, flag int) error {
+	f, err := root.OpenFile(rel, os.O_WRONLY|flag, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(codexGoIgnore)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 type codexEvent struct {

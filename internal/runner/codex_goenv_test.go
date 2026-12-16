@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // envValues returns every value env carries for key, in order, so an
@@ -209,5 +210,160 @@ func TestCodexWorkspaceWrite_UnpreparableCwdFailsTheNodeNamingThePath(t *testing
 	}
 	if _, statErr := os.Stat(ran); !os.IsNotExist(statErr) {
 		t.Error("the child was spawned although its Go directories could not be prepared")
+	}
+}
+
+// symlinkOrSkip makes link point at target, skipping where the platform will
+// not let the test create a symlink.
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create a symlink here: %v", err)
+	}
+}
+
+// prepareCodexGoEnv runs the codex protocol's preparation for a
+// workspace-write node in cwd and returns its error.
+func prepareCodexGoEnv(cwd string) error {
+	r := NewCLIRunner(RuntimeCodex, withEnviron(func() []string { return nil }))
+	spec := NodeInvocation{Prompt: testPrompt, Cwd: cwd, PermissionMode: "dontAsk"}
+	return r.prepareChildEnv(&spec)
+}
+
+// assertRefusedNaming fails unless err is a refusal naming path.
+func assertRefusedNaming(t *testing.T, err error, path string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("prepareChildEnv followed the symlink at %s instead of refusing it", path)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error %q does not name the path %q", err, path)
+	}
+}
+
+// assertEmptyDir fails unless dir exists and holds nothing.
+func assertEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("the engine wrote outside the workspace, into %s: %v", dir, entries)
+	}
+}
+
+// TestCodexWorkspaceWrite_GitignoreSymlinkOutsideIsRefused: the engine runs
+// outside the sandbox, so a .gitignore an earlier node pointed at a file
+// outside the workspace must not be overwritten through the link.
+func TestCodexWorkspaceWrite_GitignoreSymlinkOutsideIsRefused(t *testing.T) {
+	cwd, outside := t.TempDir(), t.TempDir()
+	victim := filepath.Join(outside, "bashrc")
+	if err := os.WriteFile(victim, []byte("export KEEP=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(cwd, ".oh-my-graph-go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(cwd, ".oh-my-graph-go", ".gitignore")
+	symlinkOrSkip(t, victim, link)
+
+	assertRefusedNaming(t, prepareCodexGoEnv(cwd), link)
+
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "export KEEP=1\n" {
+		t.Errorf("the file outside the workspace changed: %q (err %v)", got, err)
+	}
+}
+
+// TestCodexWorkspaceWrite_GoDirSymlinkOutsideIsRefused: .oh-my-graph-go
+// itself linked outside would put cache/, tmp/ and .gitignore there.
+func TestCodexWorkspaceWrite_GoDirSymlinkOutsideIsRefused(t *testing.T) {
+	cwd, outside := t.TempDir(), t.TempDir()
+	link := filepath.Join(cwd, ".oh-my-graph-go")
+	symlinkOrSkip(t, outside, link)
+
+	assertRefusedNaming(t, prepareCodexGoEnv(cwd), link)
+	assertEmptyDir(t, outside)
+}
+
+// TestCodexWorkspaceWrite_CacheSymlinkOutsideIsRefused: a link one level
+// down is refused the same way.
+func TestCodexWorkspaceWrite_CacheSymlinkOutsideIsRefused(t *testing.T) {
+	cwd, outside := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(cwd, ".oh-my-graph-go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(cwd, ".oh-my-graph-go", "cache")
+	symlinkOrSkip(t, outside, link)
+
+	assertRefusedNaming(t, prepareCodexGoEnv(cwd), link)
+	assertEmptyDir(t, outside)
+}
+
+// TestCodexWorkspaceWrite_SymlinkInsideTheWorkspaceIsRefusedToo: the rule is
+// "never follow", not "follow if it stays inside".
+func TestCodexWorkspaceWrite_SymlinkInsideTheWorkspaceIsRefusedToo(t *testing.T) {
+	cwd := t.TempDir()
+	elsewhere := filepath.Join(cwd, "elsewhere")
+	for _, dir := range []string{filepath.Join(cwd, ".oh-my-graph-go", "cache"), elsewhere} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(cwd, ".oh-my-graph-go", "tmp")
+	symlinkOrSkip(t, elsewhere, link)
+
+	assertRefusedNaming(t, prepareCodexGoEnv(cwd), link)
+	assertEmptyDir(t, elsewhere)
+}
+
+// TestCodexWorkspaceWrite_NoSymlinkExistingSetupIsReused: a second node in the
+// same working directory finds the directories and a correct .gitignore, and
+// the .gitignore is left as it was.
+func TestCodexWorkspaceWrite_NoSymlinkExistingSetupIsReused(t *testing.T) {
+	cwd := t.TempDir()
+	if err := prepareCodexGoEnv(cwd); err != nil {
+		t.Fatalf("first preparation: %v", err)
+	}
+	ignore := filepath.Join(cwd, ".oh-my-graph-go", ".gitignore")
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(ignore, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := prepareCodexGoEnv(cwd); err != nil {
+		t.Fatalf("reusing an existing setup: %v", err)
+	}
+
+	info, err := os.Lstat(ignore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(old) {
+		t.Errorf(".gitignore was rewritten (mtime %v, want %v)", info.ModTime(), old)
+	}
+	if got, _ := os.ReadFile(ignore); string(got) != "*\n" {
+		t.Errorf(".gitignore = %q, want %q", got, "*\n")
+	}
+}
+
+// TestCodexWorkspaceWrite_NoSymlinkWrongGitignoreIsRewritten: a regular
+// .gitignore with other content is put back to `*`.
+func TestCodexWorkspaceWrite_NoSymlinkWrongGitignoreIsRewritten(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.Mkdir(filepath.Join(cwd, ".oh-my-graph-go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ignore := filepath.Join(cwd, ".oh-my-graph-go", ".gitignore")
+	if err := os.WriteFile(ignore, []byte("!keep-me\nand-more-than-before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := prepareCodexGoEnv(cwd); err != nil {
+		t.Fatalf("prepareChildEnv: %v", err)
+	}
+
+	if got, err := os.ReadFile(ignore); err != nil || string(got) != "*\n" {
+		t.Errorf(".gitignore = %q (err %v), want %q", got, err, "*\n")
 	}
 }

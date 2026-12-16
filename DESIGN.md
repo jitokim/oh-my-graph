@@ -273,8 +273,11 @@ or test there (#457). Before spawning one, the runner creates
 absolute) and a `.oh-my-graph-go/.gitignore` holding `*`, then sets `GOCACHE`
 and `GOTMPDIR` to those directories over the operator's values
 (`codexProtocol.prepareChildEnv`, set by `CLIRunner.buildCmd` before the
-`childenv.Scrub` every child goes through). It writes nothing under `.git` and
-spawns nothing to do it. If it cannot, the node fails naming the path and is
+`childenv.Scrub` every child goes through). It creates them through an
+`os.Root` on the working directory, one level at a time, and refuses any of the
+four paths that is a symlink (even one pointing inside the workspace) or the
+wrong kind of file; a `.gitignore` already holding `*` is left as it is. It
+writes nothing under `.git` and spawns nothing to do it. If it cannot, the node fails naming the path and is
 not spawned. A `read-only` or `danger-full-access` node, and every Claude node,
 gets no such entry and no directory. The cache starts empty in every working
 directory. The `--sandbox` value is unchanged, so `.git` stays read-only and a

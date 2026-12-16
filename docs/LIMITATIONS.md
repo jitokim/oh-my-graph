@@ -306,7 +306,9 @@ has no open issue behind it.
   directory and it does not show on the `working tree:` line. The cache
   starts empty in each worktree or working directory, so the first build there
   is a cold one and slower. `read-only` and `danger-full-access` Codex nodes,
-  and every Claude node, are left as they were.
+  and every Claude node, are left as they were. If any of these paths is a
+  symlink, the engine refuses it and fails the node, so a node cannot redirect
+  the engine's writes outside the workspace.
 - **Model inheritance is Claude-only.** Under `--runtime codex`, a planned node
   runs the model `codex` itself defaults to; `--ignore-user-config` withholds
   `~/.codex/config.toml`'s `model` key, and oh-my-graph does not read it. A
