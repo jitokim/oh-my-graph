@@ -266,6 +266,20 @@ token usage; the last completed `agent_message` is the node result. A
 `--skip-git-repo-check` preserves the graph contract that a node `cwd` may be a
 non-git directory; oh-my-graph already chooses that directory explicitly.
 
+A `workspace-write` node's sandbox makes everything outside the workspace
+read-only, Go's default build cache and temp dir included, so Go could not build
+or test there (#457). Before spawning one, the runner creates
+`<cwd>/.oh-my-graph-go/cache` and `<cwd>/.oh-my-graph-go/tmp` (with `<cwd>` made
+absolute) and a `.oh-my-graph-go/.gitignore` holding `*`, then sets `GOCACHE`
+and `GOTMPDIR` to those directories over the operator's values
+(`codexProtocol.prepareChildEnv`, set by `CLIRunner.buildCmd` before the
+`childenv.Scrub` every child goes through). It writes nothing under `.git` and
+spawns nothing to do it. If it cannot, the node fails naming the path and is
+not spawned. A `read-only` or `danger-full-access` node, and every Claude node,
+gets no such entry and no directory. The cache starts empty in every working
+directory. The `--sandbox` value is unchanged, so `.git` stays read-only and a
+Codex node still cannot commit.
+
 The sandbox is a NETWORK boundary as well as a filesystem one: under
 `workspace-write` a node cannot reach the network (measured 2026-08-14,
 `gh api rate_limit` → "error connecting to api.github.com", `git ls-remote` →
@@ -3660,14 +3674,14 @@ off.
     misreport (for example "all checks passed").
   - *Read scope.* **Nothing confines `Read`, `Glob` and `Grep` to the
     worktree or the working directory.** The runner sets the child's working
-    directory (`cmd.Dir = spec.Cwd`, `internal/runner/cli.go:378`) and passes
+    directory (`cmd.Dir = spec.Cwd`, `internal/runner/cli.go:393`) and passes
     the bare tool names as `--allowedTools` and `--tools`
     (`internal/runner/claude_protocol.go:105` and `:108`, built by
     `toolPolicyFor`, `internal/coordinator/coordinator.go:927`), with no path
     scope on the rule and no `--add-dir`; `--setting-sources ""` withholds
-    settings, not files. `childenv.Scrub` (`internal/runner/cli.go:379`)
+    settings, not files. `childenv.Scrub` (`internal/runner/cli.go:394`)
     deletes four API-key variables and nothing else. Under `--runtime codex`
-    the `--sandbox` value (`internal/runner/codex_protocol.go:51`) bounds
+    the `--sandbox` value (`internal/runner/codex_protocol.go:62`) bounds
     writes and the network, not reads, and SECURITY.md already says to treat
     a Codex node's read access to your home directory as unrestricted. So a
     planted admitted fragment can make its read-only node read any file the
