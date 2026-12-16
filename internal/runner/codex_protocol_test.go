@@ -240,6 +240,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 	go func() {
 		_, err := r.Run(context.Background(), NodeInvocation{
 			Prompt: "work",
+			Cwd:    t.TempDir(),
 			SessionStarted: func(id string) {
 				started <- id
 			},
@@ -284,7 +285,7 @@ sleep 30
 	r := NewCLIRunner(RuntimeCodex, WithBinary(stub), WithTimeout(500*time.Millisecond))
 	go func() {
 		outcome, err := r.Run(context.Background(), NodeInvocation{
-			Prompt: "work", SessionStarted: func(id string) { started <- id },
+			Prompt: "work", Cwd: t.TempDir(), SessionStarted: func(id string) { started <- id },
 		})
 		done <- result{outcome: outcome, err: err}
 	}()
@@ -316,7 +317,7 @@ echo 'not-json'
 `)
 
 	r := NewCLIRunner(RuntimeCodex, WithBinary(stub))
-	outcome, err := r.Run(context.Background(), NodeInvocation{Prompt: "work"})
+	outcome, err := r.Run(context.Background(), NodeInvocation{Prompt: "work", Cwd: t.TempDir()})
 	var outputErr *NodeOutputError
 	if !errors.As(err, &outputErr) {
 		t.Fatalf("Run error = %T: %v, want NodeOutputError", err, err)

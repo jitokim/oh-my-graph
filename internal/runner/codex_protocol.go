@@ -3,6 +3,8 @@ package runner
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -87,6 +89,50 @@ func CodexSandbox(permissionMode string) string {
 	default:
 		return "workspace-write"
 	}
+}
+
+// codexGoDir is the directory, relative to a workspace-write node's working
+// directory, that holds the Go build cache and temp dir the engine points the
+// node's child at (#457).
+const codexGoDir = ".oh-my-graph-go"
+
+// prepareChildEnv gives a workspace-write node a Go build cache and Go temp dir
+// INSIDE its working directory, and returns the GOCACHE and GOTMPDIR entries
+// that point there. The sandbox makes everything outside the workspace
+// read-only, so Go's defaults (~/.cache/go-build and the system temp dir) leave
+// such a node unable to build or test any Go at all (#457).
+//
+// Both directories are created before the spawn, because Go refuses a GOTMPDIR
+// that does not exist, and a `.gitignore` holding `*` makes git ignore the
+// directory and everything in it, itself included — written as a file, so
+// nothing touches `.git` and no process is started. The cache starts empty in
+// every working directory, so a node's first build is a cold one.
+//
+// The sandbox itself is unchanged: a read-only node cannot write the
+// directories and a danger-full-access node can already reach the defaults,
+// so neither gets anything here. Any failure is returned naming the path, and
+// the node fails rather than spawning without the variables.
+func (codexProtocol) prepareChildEnv(spec NodeInvocation) ([]string, error) {
+	if CodexSandbox(spec.PermissionMode) != "workspace-write" {
+		return nil, nil
+	}
+	cwd, err := filepath.Abs(spec.Cwd)
+	if err != nil {
+		return nil, fmt.Errorf("codex run: resolve working directory %q for the Go cache: %w", spec.Cwd, err)
+	}
+	root := filepath.Join(cwd, codexGoDir)
+	cache := filepath.Join(root, "cache")
+	tmp := filepath.Join(root, "tmp")
+	for _, dir := range []string{cache, tmp} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("codex run: create Go directory %s: %w", dir, err)
+		}
+	}
+	ignore := filepath.Join(root, ".gitignore")
+	if err := os.WriteFile(ignore, []byte("*\n"), 0o644); err != nil {
+		return nil, fmt.Errorf("codex run: write %s: %w", ignore, err)
+	}
+	return []string{"GOCACHE=" + cache, "GOTMPDIR=" + tmp}, nil
 }
 
 type codexEvent struct {
