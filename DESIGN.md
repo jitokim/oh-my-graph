@@ -278,6 +278,9 @@ and `GOTMPDIR` to those directories over the operator's values
 four paths that is a symlink (even one pointing inside the workspace) or the
 wrong kind of file; a `.gitignore` already holding `*` is left as it is, and
 one holding anything else is removed and created afresh, never written through.
+Two nodes may prepare the same working directory at once: a create that finds
+its path already made is re-checked once, and a real directory or a regular
+`.gitignore` holding `*` is accepted.
 It writes nothing under `.git` and spawns nothing to do it. If it cannot, the
 node fails naming the path and is not spawned. A `read-only` or
 `danger-full-access` node, and every Claude node, gets no such entry and no
