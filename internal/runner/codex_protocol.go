@@ -183,9 +183,11 @@ func ensureGoDir(root *os.Root, rel string) error {
 const codexGoIgnore = "*\n"
 
 // ensureGoIgnore makes rel a regular file under root holding codexGoIgnore. A
-// missing file is created exclusively, which does not follow a symlink put
-// there since the Lstat; a file already holding it is left untouched; any
-// other regular file is rewritten; a symlink or non-regular file is refused.
+// file already holding it is left untouched; a symlink or non-regular file is
+// refused. Any other regular file is removed and a fresh one created in its
+// place, never truncated: it may be a hard link to a file outside the
+// workspace, and removing only drops the directory entry. Creation is
+// exclusive, so it does not follow a symlink put there since the Lstat.
 func ensureGoIgnore(root *os.Root, rel string) error {
 	info, err := root.Lstat(rel)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -207,7 +209,10 @@ func ensureGoIgnore(root *os.Root, rel string) error {
 	if string(content) == codexGoIgnore {
 		return nil
 	}
-	return writeGoIgnore(root, rel, os.O_TRUNC)
+	if err := root.Remove(rel); err != nil {
+		return err
+	}
+	return writeGoIgnore(root, rel, os.O_CREATE|os.O_EXCL)
 }
 
 func writeGoIgnore(root *os.Root, rel string, flag int) error {

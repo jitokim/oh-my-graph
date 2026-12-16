@@ -367,3 +367,32 @@ func TestCodexWorkspaceWrite_NoSymlinkWrongGitignoreIsRewritten(t *testing.T) {
 		t.Errorf(".gitignore = %q (err %v), want %q", got, err, "*\n")
 	}
 }
+
+// TestCodexWorkspaceWrite_NoSymlinkHardlinkedGitignoreLeavesOutsideFile: Lstat
+// sees a hard link as an ordinary file, so a .gitignore hard-linked to a file
+// outside the workspace must be replaced, not written through.
+func TestCodexWorkspaceWrite_NoSymlinkHardlinkedGitignoreLeavesOutsideFile(t *testing.T) {
+	cwd, outside := t.TempDir(), t.TempDir()
+	victim := filepath.Join(outside, "bashrc")
+	if err := os.WriteFile(victim, []byte("export KEEP=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(cwd, ".oh-my-graph-go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ignore := filepath.Join(cwd, ".oh-my-graph-go", ".gitignore")
+	if err := os.Link(victim, ignore); err != nil {
+		t.Skipf("cannot create a hard link here: %v", err)
+	}
+
+	if err := prepareCodexGoEnv(cwd); err != nil {
+		t.Fatalf("prepareChildEnv: %v", err)
+	}
+
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "export KEEP=1\n" {
+		t.Errorf("the file outside the workspace changed: %q (err %v)", got, err)
+	}
+	if got, err := os.ReadFile(ignore); err != nil || string(got) != "*\n" {
+		t.Errorf(".gitignore = %q (err %v), want %q", got, err, "*\n")
+	}
+}

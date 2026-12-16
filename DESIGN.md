@@ -276,11 +276,12 @@ and `GOTMPDIR` to those directories over the operator's values
 `childenv.Scrub` every child goes through). It creates them through an
 `os.Root` on the working directory, one level at a time, and refuses any of the
 four paths that is a symlink (even one pointing inside the workspace) or the
-wrong kind of file; a `.gitignore` already holding `*` is left as it is. It
-writes nothing under `.git` and spawns nothing to do it. If it cannot, the node fails naming the path and is
-not spawned. A `read-only` or `danger-full-access` node, and every Claude node,
-gets no such entry and no directory. The cache starts empty in every working
-directory. The `--sandbox` value is unchanged, so `.git` stays read-only and a
+wrong kind of file; a `.gitignore` already holding `*` is left as it is, and
+one holding anything else is removed and created afresh, never written through.
+It writes nothing under `.git` and spawns nothing to do it. If it cannot, the
+node fails naming the path and is not spawned. A `read-only` or
+`danger-full-access` node, and every Claude node, gets no such entry and no
+directory. The cache starts empty in every working directory. The `--sandbox` value is unchanged, so `.git` stays read-only and a
 Codex node still cannot commit.
 
 The sandbox is a NETWORK boundary as well as a filesystem one: under
