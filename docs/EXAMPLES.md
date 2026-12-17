@@ -838,9 +838,9 @@ it ready, waits for CI, rechecks the head, pauses at a human approval gate,
 resolves the review threads and merges — the operator's by-hand
 PR-shepherding loop, pinned in YAML. A PR merges on its current head SHA when
 three things hold: a PR comment carries an approval line (`Reviewed-by:`,
-the word `approved`, and a 7-40 character hex prefix of the head SHA — the
-format is in [CONTRIBUTING](../CONTRIBUTING.md)); every check-rollup entry
-concluded SUCCESS, SKIPPED or NEUTRAL; and `merge` has resolved every open
+then a 7-40 character hex prefix of the head SHA followed by one space and
+the word `approved` — the format is in [CONTRIBUTING](../CONTRIBUTING.md));
+every check-rollup entry concluded SUCCESS, SKIPPED or NEUTRAL; and `merge` has resolved every open
 review thread after the gate, naming each one in its report. If listing or
 resolving a thread fails, it answers `WITHHELD` and does not merge. The
 approval line's author is not checked, because every agent posts through one

@@ -2265,8 +2265,10 @@ prompt and **not** in the pattern. Three rules, none of them new:
   `CHANGES_REQUESTED` latches nothing. The `triage` node that answered its
   comments, and could push a fix, is gone — no node pushes. What `recheck`
   judges instead is an approval line: a PR comment line starting
-  `Reviewed-by:`, containing `approved`, and carrying a 7-40 character hex
-  prefix of the head SHA. One naming an older SHA does not count, and the
+  `Reviewed-by:` and carrying a 7-40 character hex token followed by one
+  space and the word `approved`, where that token is a prefix of the head SHA.
+  `<sha> not approved`, `<sha> unapproved`, a SHA written after the word and
+  one naming an older SHA do not count, and the
   comment's author is not checked, because every agent posts through one
   GitHub account. A head with no such line is `LATCHED`, and the act is the
   reviewer posting one. Admitting

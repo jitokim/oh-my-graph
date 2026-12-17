@@ -2,8 +2,9 @@
 
 - **`merge-shepherd` merges on an approval line, green CI and resolved
   threads — CodeRabbit is advisory.** A PR now merges on its current head SHA
-  when a PR comment carries a `Reviewed-by:` line containing `approved` and a
-  7-40 character hex prefix of the head SHA, and every check-rollup entry
+  when a PR comment carries a `Reviewed-by:` line in which a 7-40 character
+  hex prefix of the head SHA is followed by one space and the word `approved`
+  (`<sha> not approved` does not count), and every check-rollup entry
   concluded SUCCESS, SKIPPED or NEUTRAL, with CodeRabbit's entries ignored.
   After the approval gate, `merge` resolves every open review thread, names
   each one in its report, and answers `WITHHELD` without merging if listing or

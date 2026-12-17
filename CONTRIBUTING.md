@@ -131,8 +131,10 @@ maintainer in a hurry.
   Reviewed-by: reviewer (Codex) — 4f7785b approved.
   ```
 
-  The line starts with `Reviewed-by:`, contains the word `approved`, and
-  carries 7 to 40 hex characters of the head SHA. It approves that commit and
+  The line starts with `Reviewed-by:` and carries 7 to 40 hex characters of
+  the head SHA followed by one space and the word `approved`; more text may
+  follow. `4f7785b not approved`, `4f7785b unapproved` and a SHA written after
+  the word are not approvals. It approves that commit and
   no other: a push makes it stale, and the reviewer posts a new line for the
   new head. `graphs/merge-shepherd.yaml` merges only on a line naming the
   current head. It does not check who wrote the comment — every agent posts

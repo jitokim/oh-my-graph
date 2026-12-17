@@ -10,11 +10,13 @@
 # YAML — with the merge policy encoded in the graph shape itself (#463). A PR
 # merges only when, on its CURRENT head SHA:
 #   1. an independent-reviewer APPROVAL LINE exists: a PR issue comment holding
-#      a line that starts with `Reviewed-by:`, contains the word `approved`, and
-#      carries a hex token of 7-40 characters that is a case-insensitive prefix
-#      of the head SHA — `Reviewed-by: reviewer (Codex) — 4f7785b approved.`
-#      A line naming an OLDER SHA does not count: it approved a commit nobody is
-#      merging. Say plainly what this does NOT check: the comment's AUTHOR.
+#      a line that starts with `Reviewed-by:` and carries a hex token of 7-40
+#      characters followed by one space and the word `approved`, where THAT
+#      token is a case-insensitive prefix of the head SHA —
+#      `Reviewed-by: reviewer (Codex) — 4f7785b approved.` Text may follow
+#      `approved`. `4f7785b not approved`, `4f7785b unapproved` and a SHA written
+#      after the word do not count, and neither does a line naming an OLDER SHA:
+#      it approved a commit nobody is merging. Say plainly what this does NOT check: the comment's AUTHOR.
 #      Every agent posts through the same GitHub account, so the author field
 #      cannot tell the reviewer from the implementer, and the graph does not
 #      pretend it can. The line is the reviewer's word that it looked at this
@@ -440,9 +442,11 @@ nodes:
   #
   # The approval line is matched mechanically, inside the read: the jq
   # projection keeps every comment line that starts with `Reviewed-by:` and
-  # contains `approved`, and computes `names_head` — whether some 7-40
-  # character hex token on that line is a case-insensitive prefix of the head
-  # SHA. The node judges that boolean rather than comparing hex by eye. What
+  # carries a 7-40 character hex token IMMEDIATELY followed by one space and
+  # the word `approved`, and computes `names_head` — whether such a token is a
+  # case-insensitive prefix of the head SHA. Only the token directly before
+  # `approved` counts, so `30b7665 not approved` is no approval and a SHA
+  # quoted later on the line (`delta since 4f7785b`) is not the one judged. The node judges that boolean rather than comparing hex by eye. What
   # the line proves is limited, and the prompt says so: the comment AUTHOR is
   # not checked, because every agent posts through the same GitHub account, so
   # the line is the reviewer's word and not GitHub's. A missing line for the
@@ -507,9 +511,9 @@ nodes:
                                            state, at: .submittedAt}],
                    approvals: [.comments[] | .createdAt as $at
                                | (.body // "") | split("\n")[] | sub("\r$"; "")
-                               | select(test("^Reviewed-by:") and test("\\bapproved\\b"))
+                               | select(test("^Reviewed-by:") and test("\\b[0-9a-fA-F]{7,40} approved\\b"))
                                | {at: $at, line: .[0:200],
-                                  names_head: any(scan("\\b[0-9a-fA-F]{7,40}\\b");
+                                  names_head: any(scan("\\b([0-9a-fA-F]{7,40}) approved\\b")[0];
                                                   ascii_downcase as $t | $head | ascii_downcase | startswith($t))}]}'
       `head` IS the SHA you judge; `checks` is the rollup of that same head
       commit; every review carries the `who` who left it and the `oid` it was
@@ -525,11 +529,14 @@ nodes:
       for nothing.
 
       `approvals` holds every comment line that starts with `Reviewed-by:` and
-      contains the word `approved` — `Reviewed-by: reviewer (Codex) — 4f7785b
-      approved.` is the shape. `names_head` is true when some 7-40 character
-      hex token on that line is a case-insensitive prefix of `head`, computed
-      by the read itself, so judge that field rather than comparing hex by
-      eye. A line naming an OLDER SHA has `names_head` false and does NOT
+      carries a 7-40 character hex token IMMEDIATELY followed by one space and
+      the word `approved` — `Reviewed-by: reviewer (Codex) — 4f7785b
+      approved.` is the shape, and text may follow `approved`. A line saying
+      `4f7785b not approved` or `4f7785b unapproved`, or naming the SHA only
+      after the word, is not an approval line at all. `names_head` is true
+      when the token directly before `approved` is a case-insensitive prefix
+      of `head`, computed by the read itself, so judge that field rather than
+      comparing hex by eye. A line naming an OLDER SHA has `names_head` false and does NOT
       count: it approved a commit nobody is merging. The comment's AUTHOR is
       not checked, and cannot be: every agent posts through the same GitHub
       account, so the author field cannot tell the reviewer from anyone else.

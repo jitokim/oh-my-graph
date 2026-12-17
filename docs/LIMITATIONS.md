@@ -199,8 +199,9 @@ has no open issue behind it.
   for a human, whose path the run prints as it saves it
   (`✎ <node>  reply saved: …`).
 - **`merge-shepherd`'s approval line is a claim, not a signature.** `recheck`
-  merges only on a PR comment line that starts `Reviewed-by:`, contains
-  `approved`, and carries a 7-40 character hex prefix of the head SHA. It does
+  merges only on a PR comment line that starts `Reviewed-by:` and carries a
+  7-40 character hex prefix of the head SHA followed by one space and the word
+  `approved`. It does
   not check who wrote the comment: every agent posts through the same GitHub
   account, so the author field cannot tell the reviewer from the implementer,
   and nothing in GitHub stops another agent on that account from writing the

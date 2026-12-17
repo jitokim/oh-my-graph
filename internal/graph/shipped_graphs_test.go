@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -367,8 +368,8 @@ func TestMergeShepherdNeverAsksCodeRabbit(t *testing.T) {
 func TestRecheckRequiresAnApprovalLineForTheHead(t *testing.T) {
 	recheck, prompt := shepherdPrompt(t, "recheck")
 	for needle, why := range map[string]string{
-		`select(test("^Reviewed-by:") and test("\\bapproved\\b"))`:                                                 "the approval line starts with Reviewed-by: and carries the word approved",
-		`scan("\\b[0-9a-fA-F]{7,40}\\b")`:                                                                          "the SHA on the line is a 7-40 character hex token",
+		`select(test("^Reviewed-by:") and test("\\b[0-9a-fA-F]{7,40} approved\\b"))`:                               "the approval line starts with Reviewed-by: and carries a hex token directly followed by the word approved",
+		`scan("\\b([0-9a-fA-F]{7,40}) approved\\b")[0]`:                                                            "the SHA judged is the 7-40 character hex token directly before approved",
 		"ascii_downcase as $t | $head | ascii_downcase | startswith($t)":                                           "the token must be a case-insensitive prefix of the head",
 		"some entry of `approvals` has `names_head` true":                                                          "GREEN requires an approval line naming the head",
 		"A line naming an OLDER SHA has `names_head` false and does NOT count":                                     "an approval of a replaced commit is not an approval of the head",
@@ -400,11 +401,7 @@ func TestRecheckApprovalProjectionMatchesOnlyTheHead(t *testing.T) {
 	if err != nil {
 		t.Skip("no jq on PATH")
 	}
-	recheck, _ := shepherdPrompt(t, "recheck")
-	m := regexp.MustCompile(`(?s)--jq '(.*?)'\n`).FindStringSubmatch(recheck.Prompt)
-	if m == nil {
-		t.Fatal("recheck's prompt has no --jq projection")
-	}
+	m := recheckProjection(t)
 	const head = "813bbd0aa1b2c3d4e5f60718293a4b5c6d7e8f90"
 	fixture := `{"headRefOid":"` + head + `","reviewDecision":"CHANGES_REQUESTED","mergeStateStatus":"CLEAN",
 "statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"},{"context":"CodeRabbit","state":"PENDING"},{"name":"coderabbitai review","status":"IN_PROGRESS"}],
@@ -415,7 +412,7 @@ func TestRecheckApprovalProjectionMatchesOnlyTheHead(t *testing.T) {
  {"createdAt":"t3","body":"Reviewed-by: reviewer — 813bbd0 changes requested"},
  {"createdAt":"t4","body":"see Reviewed-by: reviewer — 813bbd0 approved"},
  {"createdAt":"t5","body":null}]}`
-	cmd := exec.Command(jq, "-c", m[1])
+	cmd := exec.Command(jq, "-c", m)
 	cmd.Stdin = strings.NewReader(fixture)
 	out, err := cmd.Output()
 	if err != nil {
@@ -442,6 +439,75 @@ func TestRecheckApprovalProjectionMatchesOnlyTheHead(t *testing.T) {
 		if w, ok := want[a.At]; !ok || a.NamesHead != w {
 			t.Errorf("approval %s names_head = %v, want %v (only a prefix of the head counts, in any case)", a.At, a.NamesHead, w)
 		}
+	}
+}
+
+// recheckProjection returns the --jq expression of recheck's `gh pr view`
+// read, the first projection in its prompt.
+func recheckProjection(t *testing.T) string {
+	t.Helper()
+	recheck, _ := shepherdPrompt(t, "recheck")
+	m := regexp.MustCompile(`(?s)--jq '(.*?)'\n`).FindStringSubmatch(recheck.Prompt)
+	if m == nil {
+		t.Fatal("recheck's prompt has no --jq projection")
+	}
+	return m[1]
+}
+
+// TestRecheckApprovalLineNeedsTheSHAThenApproved runs recheck's projection
+// over one comment line at a time. A line counts only when a 7-40 character
+// hex token is IMMEDIATELY followed by one space and `approved`, and that
+// token — not some other hex on the line — prefixes the head. Before this, a
+// line that merely contained the word passed, so `30b7665 not approved, needs
+// fix` answered RECHECKED.
+func TestRecheckApprovalLineNeedsTheSHAThenApproved(t *testing.T) {
+	jq, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skip("no jq on PATH")
+	}
+	expr := recheckProjection(t)
+	const (
+		head813 = "813bbd0aa1b2c3d4e5f60718293a4b5c6d7e8f90"
+		head4f7 = "4f7785b0a1b2c3d4e5f60718293a4b5c6d7e8f90"
+		head30b = "30b7665fe2e16f0e87c4004b3ebc457a73364000"
+	)
+	for _, c := range []struct {
+		line, head string
+		want       bool
+	}{
+		{"Reviewed-by: reviewer (Codex) — final 813bbd0 approved (delta since 4f7785b: tests only)", head813, true},
+		{"Reviewed-by: reviewer (Codex) — 4f7785b approved. Symlink escape fixed and pinned.", head4f7, true},
+		{"Reviewed-by: reviewer (Codex) — 30b7665 not approved, needs fix", head30b, false},
+		{"Reviewed-by: reviewer (Codex) — 30b7665 unapproved", head30b, false},
+		{"Reviewed-by: reviewer (Codex) — approved, see 30b7665", head30b, false},
+		{"Reviewed-by: reviewer (Codex) — 4f7785b approved.", head813, false},
+		{"Reviewed-by: reviewer (Codex) — 4f7785b approved (delta since 813bbd0)", head813, false},
+	} {
+		t.Run(c.line, func(t *testing.T) {
+			body, _ := json.Marshal(c.line)
+			fixture := `{"headRefOid":"` + c.head + `","statusCheckRollup":[],"reviews":[],"comments":[{"createdAt":"t1","body":` + string(body) + `}]}`
+			cmd := exec.Command(jq, "-c", expr)
+			cmd.Stdin = strings.NewReader(fixture)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("jq: %v", err)
+			}
+			var got struct {
+				Approvals []struct {
+					NamesHead bool `json:"names_head"`
+				}
+			}
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("decode %s: %v", out, err)
+			}
+			counts := false
+			for _, a := range got.Approvals {
+				counts = counts || a.NamesHead
+			}
+			if counts != c.want {
+				t.Errorf("approves head %s = %v, want %v (approvals %s)", c.head[:7], counts, c.want, out)
+			}
+		})
 	}
 }
 
