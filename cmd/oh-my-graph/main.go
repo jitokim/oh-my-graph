@@ -1697,7 +1697,7 @@ func noteCodexRuntimePolicy(w io.Writer, runtime runner.Runtime, g *graph.Graph,
 	// Named files, because the user's own graph is the thing at risk. Where the
 	// network node SITS is the part that decides what a failure costs, and it is
 	// not always the last node: apply-flags pushes from its first, merge-shepherd
-	// runs `gh` in all five of its model nodes and so fails at node 1 having done
+	// runs `gh` in all four of its model nodes and so fails at node 1 having done
 	// nothing at all.
 	fmt.Fprintln(w, "  No network: a sandboxed node cannot reach it — `gh`, `git push` and `git ls-remote` fail — so a graph halts at its FIRST node that publishes, wherever that sits.")
 	fmt.Fprintln(w, "    Last node: adr-driven-dev (finalize), and every user of graphs/fragments/pr-publish.yaml (self-dev, dev-review-pr, backlog-batch). First node: apply-flags (dev pushes before verify reads). Every node: merge-shepherd, which is `gh` end to end and fails at node 1 having done nothing.")

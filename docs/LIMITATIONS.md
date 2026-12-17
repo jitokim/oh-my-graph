@@ -198,6 +198,22 @@ has no open issue behind it.
   in `<run-id>/failed/<node>.out` once the loop is exhausted — the copy meant
   for a human, whose path the run prints as it saves it
   (`✎ <node>  reply saved: …`).
+- **`merge-shepherd`'s approval line is a claim, not a signature.** `recheck`
+  merges only on a PR comment line that starts `Reviewed-by:`, contains
+  `approved`, and carries a 7-40 character hex prefix of the head SHA. It does
+  not check who wrote the comment: every agent posts through the same GitHub
+  account, so the author field cannot tell the reviewer from the implementer,
+  and nothing in GitHub stops another agent on that account from writing the
+  line. A line naming an older SHA does not count. Two more things follow from
+  the graph's shape. Its `recheck` and `merge` nodes hold `Bash(gh api
+  graphql *)`, which admits mutations too; only `recheck`'s prompt keeps it
+  from resolving threads. And after the gate, `merge` resolves **every** open
+  review thread before it merges — names each one in its report, and answers
+  `WITHHELD` without merging if listing or resolving fails — so a thread you
+  want answered first is a reason to reject at the gate. CodeRabbit is not in
+  any of this: it is advisory, and the graph neither waits for it nor lets its
+  `CHANGES_REQUESTED` block a merge
+  ([#463](https://github.com/jitokim/oh-my-graph/issues/463)).
 - **`budget_usd` is enforced per node, but not sub-call or across nodes.**
   A positive budget is passed to claude as `--max-budget-usd`, so claude aborts a
   node the moment its own spend crosses the budget (a real mid-run kill), and the
@@ -258,7 +274,7 @@ has no open issue behind it.
     is the pushed SHA. Its LAST node, `verify`, is `permission_mode: plan` with
     `git diff`/`log`/`show` and needs no network at all. So a graph can publish
     without finishing on a network node.
-  - **Several** — `merge-shepherd`, which runs `gh` in all five of its model
+  - **Several** — `merge-shepherd`, which runs `gh` in all four of its model
     nodes. Its FIRST node, `verify`, runs `gh pr view`, `gh pr diff` and
     `git fetch origin pull/<n>/head`, so a Codex run of it fails at node 1
     having done nothing. That is cheaper than a late failure, not worse — but
