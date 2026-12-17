@@ -995,9 +995,8 @@ nodes:
     # before failing its own verdict check, and blindly re-enters
     # `gh pr merge`. They add no mutation — see step 0 and ADR 0019.
     # `gh api graphql` lists the review threads and resolves coderabbitai's
-    # (step 1). It
-    # admits any GraphQL call, not just those two, so the prompt is what
-    # narrows it: no prefix rule can tell one query text from another.
+    # (step 1). It admits any GraphQL call, not just those two, so the prompt
+    # is what narrows it: no prefix rule can tell one query text from another.
     allowed_tools:
       - "Bash(gh pr view *)"
       - "Bash(git merge-base *)"
