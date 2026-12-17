@@ -2218,12 +2218,12 @@ prompt and **not** in the pattern. Three rules, none of them new:
 - **Leaving a token out of the pattern is how a graph halts on purpose.** A PR
   only a person can unstick must not reach the human gate, so `LATCHED` is
   written by the prompt, matched by nothing, and fails the node — the same
-  shape the retired `triage` node's `BLOCKED` had. The absent token is part of the grammar; a
-  reader who sees only the regex sees two thirds of it, which is why the prompt
-  names all three. It also bounds what the two-halves rule can deliver: a
-  pattern cannot *shape* a token it must reject, so `LATCHED`'s second half —
-  the `unblock:` act — is prompt-side only, and what holds it is a test
-  (`internal/graph/shipped_graphs_test.go`), not a regex.
+  shape the retired `triage` node's `BLOCKED` had. The absent token is part of
+  the grammar; a reader who sees only the regex sees two thirds of it, which is
+  why the prompt names all three. It also bounds what the two-halves rule can
+  deliver: a pattern cannot *shape* a token it must reject, so `LATCHED`'s
+  second half — the `unblock:` act — is prompt-side only, and what holds it is
+  a test (`internal/graph/shipped_graphs_test.go`), not a regex.
 - **Split the failing outcomes by the operator's next ACTION, not by
   severity.** This node used to call its halting verdict `BLOCKED` and define
   it as RED — "a judgment that something is wrong with the code". That filed
