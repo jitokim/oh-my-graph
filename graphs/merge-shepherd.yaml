@@ -1,72 +1,89 @@
 # merge-shepherd — the operator's PR-shipping loop as a graph.
 #
-#   verify ─▶ ready-and-wait ─▶ triage ─▶ recheck ─▶ approve-merge ─▶ merge
-#                                                       (gate)
+#   verify ─▶ ready-and-wait ─▶ recheck ─▶ approve-merge ─▶ merge
+#                                             (gate)
 #
 # What this replaces: the loop the human operator runs by hand on every PR —
 # fetch the head, `make local` in a scratch checkout, mark the PR ready, wait
-# for CI and CodeRabbit, work through the review comments, wait out the checks
-# your own fix restarted, merge, pull, rebuild, prune. Same steps, same order,
-# pinned in YAML — with the merge policy encoded in the graph shape itself:
-# merge happens only AFTER the review is settled over EVERY reviewer, bot and
-# human. GitHub's own `reviewDecision` counts them all, but it is PR-LEVEL and
+# for CI, confirm the independent review approved the head, resolve the review
+# conversations, merge, pull, rebuild, prune. Same steps, same order, pinned in
+# YAML — with the merge policy encoded in the graph shape itself (#463). A PR
+# merges only when, on its CURRENT head SHA:
+#   1. an independent-reviewer APPROVAL LINE exists: a PR issue comment holding
+#      a line that starts with `Reviewed-by:` and carries a hex token of 7-40
+#      characters followed by one space and the word `approved`, where THAT
+#      token is a case-insensitive prefix of the head SHA —
+#      `Reviewed-by: reviewer (Codex) — 4f7785b approved.` Text may follow
+#      `approved`. `4f7785b not approved`, `4f7785b unapproved` and a SHA
+#      written after the word do not count, and neither does a line naming an
+#      OLDER SHA: it approved a commit nobody is merging. Say plainly what this
+#      does NOT check: the comment's AUTHOR. Every agent posts through the same
+#      GitHub account, so the author field cannot tell the reviewer from the
+#      implementer, and the graph does not pretend it can. The line is the
+#      reviewer's word that it looked at this SHA, and nothing in GitHub stops
+#      another agent on that account from writing it;
+#   2. CI is green on that head: every check-rollup entry concluded SUCCESS,
+#      SKIPPED or NEUTRAL. An entry whose name or context contains "CodeRabbit"
+#      (any case) is ignored entirely — nothing waits for it, nothing judges it;
+#   3. every review conversation is resolved, because main requires
+#      conversation resolution. The engine never resolves a human's
+#      conversation: the owner comments through the same GitHub account as the
+#      agents, so any thread not started by the bot may be a person's word.
+#      `merge`, AFTER the gate, resolves ONLY the unresolved review threads
+#      whose first comment's author is `coderabbitai`, names each (path, url)
+#      in its report, and only then runs `gh pr merge`. If it finds any other
+#      unresolved thread, it resolves nothing, does not merge, and answers
+#      WITHHELD listing those threads (author, url); recheck answers UNSETTLED
+#      over the same thread before the gate. If listing or resolving fails,
+#      it does not merge.
+# No reviewer other than coderabbitai may hold an OPEN request for changes
+# either: a person's does not clear on a push, only that reviewer approving or a
+# maintainer dismissing it does. GitHub's own `reviewDecision` is PR-LEVEL and
 # never scoped to a SHA — and a COMMENTED review does not clear a
-# CHANGES_REQUESTED — so it stays set over a review a later push superseded,
-# and the graph reads the reviews themselves rather than that one field. No
-# reviewer other than the bot may hold an OPEN request for changes (a person's
-# does not clear on a push: only that reviewer approving, or a maintainer
-# dismissing it, clears one), CodeRabbit's LATEST review on the SHA being
-# merged is not one, every comment it had made when triage ran is actioned,
-# and `--admin` is
+# CHANGES_REQUESTED — so the graph reads the reviews themselves rather than
+# that one field. CodeRabbit's comments and reviews are ADVISORY: the graph
+# never waits for them, never asks for one, never actions them, and its
+# CHANGES_REQUESTED latches nothing. No node pushes a commit. `--admin` is
 # never a way past an unfinished review (it may only grease merge-queue
-# mechanics once the review is complete — see CONTRIBUTING). Note the seam that
-# wording leaves, because the graph does not close it: an incremental review of
-# triage's OWN fix that merely COMMENTS passes recheck untriaged, since there is
-# no arc back to triage. Its notes reach the operator at the gate and nowhere
-# else.
+# mechanics once the review is complete — see CONTRIBUTING).
 #
-# Out of scope: bot-authored PRs (Dependabot). CodeRabbit skips bot authors
-# ("Review skipped — Bot user detected") and declines an `@coderabbitai review`
-# comment too, so ready-and-wait's condition — CodeRabbit's latest review on
-# the SHA being merged — can never settle, and `resume --retry-failed` halts at
-# the same node again. Do not run this graph on one. A bot PR lands BY HAND: an
-# independent review approval, `gh pr checks <pr>` all green, then
+# Out of scope: bot-authored PRs (Dependabot). A bot PR carries no changelog
+# fragment, so the `changelog` CI job is red and ready-and-wait answers LATCHED.
+# Do not run this graph on one. A bot PR lands BY HAND: an independent review
+# approval, `gh pr checks <pr>` all green, then
 # `gh pr merge <pr> --squash --delete-branch` (#459).
 #
 # Clean tree required: verify and merge run `git`/`make` inside the repo you
-# point at. The PR itself is only ever touched through THROWAWAY worktrees
+# point at. The PR itself is only ever touched through a THROWAWAY worktree
 # (`git worktree add --detach /tmp/shepherd-... <sha>` — plain git run by the
 # node via Bash, not the engine's `worktree:` seam, which branches from the
 # invocation repo's HEAD rather than the PR head this graph needs).
 #
 # Shepherds on DIFFERENT PRs may run in one repo at once; two runs on the SAME
 # PR at once are not supported, since the worktree directory is per PR
-# (`/tmp/shepherd-<pr>`, `/tmp/shepherd-triage-<pr>`): step 0 of one run removes
-# the other's worktree, and the engine check's EXIT trap deletes the ref they
-# share. Another PR's run, or the operator, may fetch at any moment — so
-# nothing here reads git's one shared
-# last-fetched pointer, which any concurrent fetch can repoint to another
-# commit (#360). verify and triage read the PR head SHA from gh, fetch the PR
+# (`/tmp/shepherd-<pr>`): step 0 of one run removes the other's worktree, and
+# the engine check's EXIT trap deletes the ref they share. Another PR's run, or
+# the operator, may fetch at any moment — so nothing here reads git's one
+# shared last-fetched pointer, which any concurrent fetch can repoint to
+# another commit (#360). verify reads the PR head SHA from gh, fetches the PR
 # into a NAMED, CONTENT-ADDRESSED ref, `refs/omg-shepherd/pr-<pr>/<sha>`,
-# confirm it resolves to that SHA, and build the worktree DETACHED at the SHA
-# itself. A concurrent fetch cannot redirect either one. Each node records the SHA
-# it fetched in its worktree's own per-worktree ref,
+# confirms it resolves to that SHA, and builds the worktree DETACHED at the SHA
+# itself. A concurrent fetch cannot redirect either one. The node records the
+# SHA it fetched in its worktree's own per-worktree ref,
 # `refs/worktree/omg-shepherd-sha`, which lives in that worktree's private git
-# dir and so goes away with the worktree. An engine `success_check.verify` on
-# each node then ties the commit the node tested to the PR head — the
-# worktree's HEAD must equal gh's `headRefOid` — and does the cleanup: an EXIT
-# trap removes the worktree and deletes exactly that run's ref. That check only
-# runs once the node's verdict pattern has passed (the scheduler calls verify
-# after result_matches), so cleanup is SPLIT ON PURPOSE: on a non-passing
-# verdict — verify's FAIL, triage's BLOCKED — the AGENT removes its own
-# worktree and ref before answering, because no engine check will; on a
-# passing verdict — PASS, TRIAGED — the agent must NOT, because the engine
-# check needs the worktree to compare and cleans up through its trap. Do not
-# "simplify" this to one side: agent-only cleanup leaves nothing for the
-# check to inspect, engine-only cleanup leaks on every red `make local`.
-# Step 0 of the next attempt still clears anything left over. A run killed
-# outright can still leave a ref: list leftovers with
-# `git for-each-ref refs/omg-shepherd` and remove one with
+# dir and so goes away with the worktree. An engine `success_check.verify` then
+# ties the commit the node tested to the PR head — the worktree's HEAD must
+# equal gh's `headRefOid` — and does the cleanup: an EXIT trap removes the
+# worktree and deletes exactly that run's ref. That check only runs once the
+# node's verdict pattern has passed (the scheduler calls verify after
+# result_matches), so cleanup is SPLIT ON PURPOSE: on FAIL the AGENT removes its
+# own worktree and ref before answering, because no engine check will; on PASS
+# the agent must NOT, because the engine check needs the worktree to compare
+# and cleans up through its trap. Do not "simplify" this to one side:
+# agent-only cleanup leaves nothing for the check to inspect, engine-only
+# cleanup leaks on every red `make local`. Step 0 of the next attempt still
+# clears anything left over. A run killed outright can still leave a ref: list
+# leftovers with `git for-each-ref refs/omg-shepherd` and remove one with
 # `git update-ref -d <ref>`.
 #
 # Honest note on the two waits: ready-and-wait and recheck are waits under a
@@ -75,16 +92,17 @@
 # dies on a network error, bounded by each node's own timeout. They used to be
 # `sleep 30` loops, and the CLI now refuses a foreground `sleep`, so each wait
 # silently degraded to a single read (#295); the watch blocks inside `gh`
-# instead, and covers status contexts such as CodeRabbit's as well as check
-# runs. A node's final reply is its verdict, so nothing may be backgrounded: a
-# node that kicks off a wait loop and reports "will follow up" has already ended
-# its turn, and success_check sees the interim report instead of the verdict.
-# The two waits differ only in what an unfinished wait means. ready-and-wait
-# waits BEFORE any fix exists, so not-yet-concluded is a plain failure — it
-# reports the actual state as NOT READY, fails its READY check, and the operator
-# decides. recheck waits AFTER triage may have pushed, where the whole run is
-# already paid for, so its timeout is a third verdict rather than a failure; see
-# its own comment.
+# instead. The watch also blocks on CodeRabbit's status context, which this
+# graph ignores, so a node issues it only while an entry it DOES judge is still
+# pending. A node's final reply is its verdict, so nothing may be backgrounded:
+# a node that kicks off a wait loop and reports "will follow up" has already
+# ended its turn, and success_check sees the interim report instead of the
+# verdict. The two waits differ only in what an unfinished wait means.
+# ready-and-wait is the first wait, so not-yet-concluded is a plain failure —
+# it reports the actual state as NOT READY, fails its READY check, and the
+# operator decides. recheck is the judgment the gate approves, made once the
+# whole run is already paid for, so its timeout is a third verdict rather than
+# a failure; see its own comment.
 #
 # A wait is only honest over a SELF-RESOLVING condition — one a machine that is
 # already working will clear with nobody doing anything: a check run
@@ -93,7 +111,7 @@
 # the clock will never clear it, because what clears it is an ACT by a person —
 # a review that requested changes, a workflow run awaiting a maintainer's
 # approval, a required context nobody reports, a branch that conflicts with its
-# base, a bot that will not review again until it is asked. Waiting out a latch
+# base, an approval line nobody has posted for the head. Waiting out a latch
 # spends the whole timeout to learn nothing and then reports the latch as if it
 # were slowness. So both waits CLASSIFY before they wait, and a latch gets a
 # verdict that names the act rather than a waiting budget: the token is
@@ -103,27 +121,13 @@
 # ready-and-wait's own step 1 is this graph's oldest instance of it: a DRAFT PR
 # is a latch, and the graph has always acted on that one instead of waiting.
 #
-# What the waits look AT, and the keyhole that was widened on 2026-08-11. Both
-# waits used to model "is this PR ready" as ONE BOT'S OPINION plus a check
-# rollup: recheck filtered `reviews` down to `coderabbitai` and read neither
-# `reviewDecision` nor `mergeStateStatus` — the two fields GitHub computes for
-# exactly this question. A HUMAN reviewer's CHANGES_REQUESTED was therefore
-# invisible to the entire chain: ready-and-wait's condition never mentioned it,
-# recheck filtered it out and answered RECHECKED, the gate comment told the
-# operator that review status was no longer theirs to confirm, and merge held a
-# licence to `--admin` justified by a review that was "complete by
-# construction" — a construction with no human in it. Not a hang: a MERGE. A
-# conflicting PR was invisible the same way and ended the run green, because
-# merge met the conflict, answered WITHHELD, and WITHHELD passed. Both waits now
-# project EVERY review with its author, read `reviewDecision` and
-# `mergeStateStatus` alongside them, and judge the WHOLE check
-# rollup instead of an entry named `test`. The unfiltered review list is what
-# does the work: `reviewDecision` is reported, not judged by, because it is
-# PR-level and one word for two different latches — the bot's, which a
-# re-request clears, and a person's, which only that person or a maintainer
-# does. See ADR 0019's 2026-08-11 update for
-# how that keyhole, and not the latch story alone, is what ties the incidents
-# together.
+# What the waits look AT. Both project EVERY review with its author, read
+# `reviewDecision` and `mergeStateStatus` alongside them, and judge the WHOLE
+# check rollup instead of an entry named `test`. The unfiltered review list is
+# what does the work: a rollup filtered to one bot once let a human's
+# CHANGES_REQUESTED reach `merge` labelled green (ADR 0019's 2026-08-11
+# update). `reviewDecision` is reported, not judged by, because it is PR-level
+# and is set by CodeRabbit's advisory review as readily as by a person's.
 #
 # The merge verdict is two-valued on purpose: MERGED <sha> or WITHHELD
 # <reason>. A deliberate refusal to merge can PASS — refusing to go past an
@@ -135,9 +139,10 @@
 # recheck's recorded verdict (the first line of its artifact) and the PR's live
 # state on GitHub. Four rules, and nothing else:
 #   1. recheck said RECHECKED <40-hex sha> → PASS only if the PR is MERGED at
-#      exactly that head. OPEN (a denied merge), OPEN with auto-merge queued
-#      (this graph merges directly, never queues), MERGED at another head (a
-#      push landed after recheck) and CLOSED all FAIL.
+#      exactly that head. OPEN (a denied merge, or a review thread merge could
+#      not or would not resolve), OPEN with auto-merge queued (this graph merges
+#      directly, never queues), MERGED at another head (a push landed after
+#      recheck) and CLOSED all FAIL.
 #   2. RECHECKED with a sha that is not exactly 40 hex characters → FAIL.
 #   3. recheck did not say RECHECKED (UNSETTLED) → PASS only if the PR is still
 #      OPEN with no auto-merge queued: that is the deliberate WITHHELD. MERGED
@@ -146,30 +151,25 @@
 #   4. gh failed, the artifact is unreadable or empty, or gh printed something
 #      unexpected → FAIL. A verification that could not complete never passes.
 # Rule 1 is stricter than "WITHHELD passes" in one more place, and it is meant
-# to be: a WITHHELD after a RECHECKED recheck — a refused `--admin`, a merge
-# blocked by something recheck did not see — now FAILS too. The run halts and
-# the operator acts; `oh-my-graph resume <run-id> --retry-failed` re-runs
-# merge, and its prompt's step 0 is what makes that re-run safe (it sees a
-# merge that already landed and reports it instead of merging twice). So a
-# green run now means what it reads as: the PR is MERGED at the head recheck
-# judged, or recheck came back UNSETTLED and the PR is still open, untouched.
-# WITHHELD is a FALLBACK, not the routine answer to pending checks: recheck
-# is what waits for those now, and merge reaches WITHHELD only when recheck
-# came back UNSETTLED and the operator approved the gate anyway (or the merge
-# was refused, which halts the run under rule 1). Say the trade plainly: the
-# checks-outlast-the-wait case ends GREEN having merged nothing — UNSETTLED
-# passes and merge answers WITHHELD — and it ended green before recheck too,
-# because WITHHELD was then the ROUTINE answer to a review triage's own push had
-# restarted, and WITHHELD passed. Three of the five observed hits ended exactly
-# that way (see the recheck comment). So this node does not turn a red
-# terminal state green; it makes that state RARER — the common case, a fix
-# pushed and checks that restart and conclude in minutes, now merges where it
-# used to withhold — and VISIBLE, since recheck names the SHA and the pending
-# entry before the gate instead of merge discovering it after. What must never
-# pass is
-# the third thing a model writes: a promise to merge later. That reply once
-# ended a real run of this graph green with nothing merged, and the only reason
-# the operator noticed was that `git pull` did not move.
+# to be: a WITHHELD after a RECHECKED recheck — a refused `--admin`, a thread
+# that would not resolve, a merge blocked by something recheck did not see —
+# FAILS too, and so does one over a thread somebody other than coderabbitai
+# opened after recheck read them. The run halts and the operator acts;
+# `oh-my-graph resume <run-id> --retry-failed` re-runs merge, and its prompt's
+# step 0 is what makes that re-run safe (it sees a merge that already landed and
+# reports it instead of merging twice). So a green run means what it reads as:
+# the PR is MERGED at the head recheck judged, or recheck came back UNSETTLED
+# and the PR is still open, untouched. WITHHELD is a FALLBACK, not the routine
+# answer to pending checks: recheck is what waits for those, and merge reaches a
+# passing WITHHELD only when recheck came back UNSETTLED and the operator
+# approved the gate anyway. Say the trade plainly: that case ends GREEN having
+# merged nothing — UNSETTLED passes and merge answers WITHHELD. This node does
+# not turn that terminal state red; it makes it VISIBLE, since recheck names the
+# SHA and the pending entry before the gate instead of merge discovering it
+# after. What must never pass is the third thing a model writes: a promise to
+# merge later. That reply once ended a real run of this graph green with nothing
+# merged, and the only reason the operator noticed was that `git pull` did not
+# move.
 #
 # The mirror failure has happened too, and it is fixed on the OTHER side. Run
 # 20260807-144514 merged PR #135 for real, opened its reply with one line of
@@ -184,8 +184,10 @@
 # free re-run it is at every other node. See the success_check comment below
 # and ADR 0019.
 #
-# The run pauses at the approve-merge gate (exit 2). Read triage's table and
-# recheck's verdict — which names the SHA it judged — then resume:
+# The run pauses at the approve-merge gate (exit 2). Read recheck's verdict —
+# which names the SHA it judged, the approval line it found and the number of
+# unresolved coderabbitai threads merge will resolve, or, under UNSETTLED, the
+# threads somebody else started that a person must resolve — then resume:
 #   oh-my-graph resume <run-id> --approve approve-merge
 #
 # Run (against a clean tree):
@@ -292,32 +294,26 @@ nodes:
       Local verify said: {{ artifacts.verify | inline }}.
       Mark PR #{{ inputs.pr }} ready for review: `gh pr ready {{ inputs.pr }}`.
 
-      One read gives you everything, and it is the same read `recheck` makes
-      later. Project it down to the fields the rules below use — the raw
-      `reviews` and `comments` arrays carry every body, which is kilobytes of
-      text per read that no rule reads:
+      One read gives you everything the rules below use. Project it down to
+      those fields — the raw `reviews` array carries every body, which is
+      kilobytes of text per read that no rule reads:
         gh pr view {{ inputs.pr }} \
-          --json headRefOid,statusCheckRollup,reviewDecision,mergeStateStatus,reviews,comments \
+          --json headRefOid,statusCheckRollup,reviewDecision,mergeStateStatus,reviews \
           --jq '{now: (now | todate),
                  head: .headRefOid,
                  review_decision: .reviewDecision,
                  merge_state: .mergeStateStatus,
-                 checks: [.statusCheckRollup[] | {name: (.name // .context), status, conclusion, state}],
+                 checks: [.statusCheckRollup[] | {name: (.name // .context), status, conclusion, state}
+                          | select((.name // "") | test("coderabbit"; "i") | not)],
                  reviews: [.reviews[] | {who: .author.login, oid: .commit.oid,
-                                         state, at: .submittedAt}],
-                 last_bot_note: ([.comments[] | select(.author.login == "coderabbitai")] | last
-                                 | {at: .createdAt,
-                                    limited: ((.body // "") | test("review limit|rate limit"; "i")),
-                                    excerpt: ((.body // "") | gsub("<!--[^>]*-->"; "")
-                                              | (([scan("(?i).{0,40}(?:review limit|rate limit).{0,240}"; "m")] | first)
-                                                 // (sub("^\\s+"; "") | .[0:240])))})}'
+                                         state, at: .submittedAt}]}'
 
-      `reviews` is EVERY reviewer's, not just the bot's — a human's
-      CHANGES_REQUESTED is the one this graph used to be blind to, so the
-      projection names `who`. The `excerpt` is the region AROUND the rate-limit
-      phrase, not the head of the comment: the bot's notice sits ten lines
-      under a walkthrough image, and the head of the body is that image.
-      `now` is the moment of the read itself. It is the clock every wait
+      `checks` leaves out every entry whose name or context contains
+      "CodeRabbit", in any case. That is on purpose: CodeRabbit is advisory
+      here, so nothing waits for its status and nothing judges it. Do not add
+      it back. `reviews` is EVERY reviewer's, so the projection names `who`:
+      a human's CHANGES_REQUESTED is the one this graph must never be blind
+      to. `now` is the moment of the read itself. It is the clock every wait
       budget below is measured on, and nothing else in your grant tells the
       time.
 
@@ -326,37 +322,38 @@ nodes:
       self-resolving do you wait, and you wait with gh's own blocking watch —
       NEVER `sleep`, which this CLI refuses in the foreground:
         gh pr checks {{ inputs.pr }} --watch --interval 30
-      It blocks until every rollup entry — check runs AND status contexts,
-      CodeRabbit's included — has finished. Give that Bash call a 5-minute
-      timeout (300000 ms). Its exit code is NOT the verdict: whenever it
-      returns, for whatever reason, make the read above again and classify
-      THAT. If the watch died on a network error, or ran out its 5 minutes
-      with entries still pending, re-issue it. If it returns at once with
-      nothing pending while the review is still missing, nothing in your
-      grant blocks on that path: the watch has nothing to wait on and there
-      is no `sleep`, so each re-read follows the last within seconds. Re-read
-      anyway, and count that wait on `now`, never in reads; it is the
-      not-moving case below. Run all of it in the FOREGROUND,
-      blocking. NEVER background anything: no `&`, no `nohup`, no
-      run_in_background, no "I'll keep polling and report back". Your FINAL
-      reply IS the verdict, so you cannot reply until the wait has actually
-      reached one — an interim report ends the node and fails it.
+      It blocks until every rollup entry — CodeRabbit's status included —
+      has finished, so issue it only while an entry of `checks` is still
+      unfinished; if the only thing pending is CodeRabbit's, there is nothing
+      to wait for. Give that Bash call a 5-minute timeout (300000 ms). Its
+      exit code is NOT the verdict: whenever it returns, for whatever reason,
+      make the read above again and classify THAT. If the watch died on a
+      network error, or ran out its 5 minutes with entries of `checks` still
+      pending, re-issue it. If `checks` is EMPTY — the watch then exits at
+      once with "no checks reported" — nothing in your grant blocks on that
+      path: the watch has nothing to wait on and there is no `sleep`, so each
+      re-read follows the last within seconds. Re-read anyway, and count that
+      wait on `now`, never in reads; it is the not-moving case below. Run all
+      of it in the FOREGROUND, blocking. NEVER background anything: no `&`,
+      no `nohup`, no run_in_background, no "I'll keep polling and report
+      back". Your FINAL reply IS the verdict, so you cannot reply until the
+      wait has actually reached one — an interim report ends the node and
+      fails it.
 
-      READY means BOTH hold:
-        - EVERY entry of `checks` is finished and good — `status` COMPLETED
-          with `conclusion` SUCCESS, SKIPPED or NEUTRAL, or `state` SUCCESS.
-          Judge the WHOLE rollup and NEVER one check by name: this graph runs
-          against whatever repo you point it at, whose checks are named
-          whatever they are named, and the repo it was written in carries
-          three entries. A red one of the other two must not read as green.
-        - coderabbitai has a COMPLETED review on the PR (a submitted review
-          in `reviews`; a "review in progress" placeholder comment is not one).
+      READY means `checks` is NOT empty and EVERY entry of it is finished and
+      good — `status` COMPLETED with `conclusion` SUCCESS, SKIPPED or
+      NEUTRAL, or `state` SUCCESS. Judge the WHOLE rollup and
+      NEVER one check by name: this graph runs against whatever repo you point it at, whose
+      checks are named whatever they are named, and the repo it was written in
+      carries three entries. A red one of the other two must not read as
+      green. No review is part of READY: the approval this graph merges on is
+      judged later, by recheck, on the head it actually merges.
 
       Before you wait, and again on EVERY read, classify what is missing.
       A condition is SELF-RESOLVING — wait it out — when a machine already at
-      work will clear it with nobody doing anything: a check run IN_PROGRESS, a
-      status context PENDING, `merge_state` UNKNOWN (GitHub computes
-      mergeability asynchronously), a "review in progress" placeholder.
+      work will clear it with nobody doing anything: a check run IN_PROGRESS,
+      a status context PENDING, `merge_state` UNKNOWN (GitHub computes
+      mergeability asynchronously).
       A condition is LATCHED when the clock will never clear it, because what
       clears it is an ACT by a person. Do not wait on a latch; answer at once:
         - a `checks` entry finished and BAD (COMPLETED with FAILURE,
@@ -368,58 +365,41 @@ nodes:
           — in `reviews`, that person's latest CHANGES_REQUESTED is not
           followed by an APPROVED from the SAME person → read that review. It
           clears only when that reviewer re-reviews with APPROVED or a
-          maintainer dismisses it: a push does not clear one, a COMMENTED does
-          not, and `triage` actions CodeRabbit's comments only, so nothing
-          downstream of here clears it either. Name the person and the commit
-          their review sits on.
-          coderabbitai's OWN CHANGES_REQUESTED is NOT a latch: it is this
-          graph's ordinary path, and `triage` is the node whose entire job is
-          to action it. Every PR this graph has shepherded opened with exactly
-          that review. Note what that means for `review_decision`, which is why
-          this rule reads `reviews` instead: the field flips to
-          CHANGES_REQUESTED at the very instant the bot submits one, which is
-          the same instant the READY condition above is met, so gating on the
-          field alone would halt the normal run before triage ever ran.
+          maintainer dismisses it: a push does not clear one, and a COMMENTED
+          does not. Name the person and the commit their review sits on.
+          coderabbitai's OWN CHANGES_REQUESTED is NOT a latch: CodeRabbit is
+          advisory, and nothing in this graph waits on or answers it. Note
+          what that means for `review_decision`, which is why this rule reads
+          `reviews` instead: the field flips to CHANGES_REQUESTED the instant
+          the bot submits one, so gating on the field would halt the run over
+          a review this graph does not judge.
         - `merge_state` is DIRTY → the PR conflicts with its base: rebase or
           merge the base in, and push.
-        - `last_bot_note.limited` is true AND `last_bot_note.at` is NEWER than
-          the newest `at` in `reviews` — the bot's most recent word is that its
-          review limit is reached, and `excerpt` carries that notice, which
-          says "next review available in N minutes" → the clock opens the
-          WINDOW, not the review: the operator waits the stated N minutes and
-          then posts `@coderabbitai review` on the PR. Nothing arrives if
-          nobody asks. If a review is NEWER than the note, the bot already
-          reviewed past that limit and the note is spent — not a latch.
-          (`limited` is a regex over the whole comment, so it can fire on a
-          comment that merely discusses a rate limit. That costs the operator
-          one glance; missing a real one costs the whole timeout, which is what
-          happened on 2026-08-04.)
       Every act named in that list is the OPERATOR's, and you REPORT it — this
-      graph does not resolve a review thread, re-request a review or sleep out
-      a rate-limit window on its own judgement (ADR 0021 §3). Your grant is
-      wide enough to do all three. Do not. `gh pr ready` in step 1 is the one
-      act this node performs, and only because a DRAFT PR is its own
-      precondition.
+      graph does not resolve a review thread or re-request a review on its own
+      judgement at this node (ADR 0021 §3). Your grant is wide enough to do
+      both. Do not. `gh pr ready` in step 1 is the one act this node performs,
+      and only because a DRAFT PR is its own precondition.
       Two conditions are only distinguishable by not moving — a `checks` entry
-      stuck at QUEUED (a fork or first-contributor run awaiting approval) and
-      no coderabbitai review at all. Each has its own bound, and neither is a
-      count of reads. A QUEUED entry is pending, so the watch blocks on it: if
-      it is exactly as it started after TWO watches that ran out their 5
-      minutes, it is LATCHED, not slow. A missing review with nothing pending
-      is the path nothing blocks on: once `now` on your read is 5 minutes
-      past `now` on the first read that found it that way, with still no
-      review and still nothing pending, it is LATCHED, not slow. If the
-      bot's own status turns up PENDING in the meantime, the watch has
-      something to block on again and that 5-minute bound no longer applies.
+      stuck at QUEUED or EXPECTED (a fork or first-contributor run awaiting
+      approval, or a required context nobody reports) and a `checks` that is
+      empty (no workflow reported on this head at all). Each has its own
+      bound, and neither is a count of reads. A QUEUED or EXPECTED entry is
+      pending, so the watch blocks on it: if it is exactly as it started
+      after TWO watches that ran out their 5 minutes, it is LATCHED, not
+      slow. An empty `checks` is the path nothing blocks on: once `now` on
+      your read is 5 minutes past `now` on the first read that found it that
+      way, with `checks` still empty, it is LATCHED, not slow — unblock:
+      approve the run in the Actions tab, or drop the dead required context.
 
       Your reply must START with exactly one of these three verdicts — the
       token as the very FIRST characters, with no markdown emphasis
       (`**READY**` is WRONG), no heading, no backticks, no preamble:
-        - READY — both conditions above hold; a one-line status after it.
+        - READY — the condition above holds; a one-line status after it.
         - LATCHED <what is stuck>; unblock: <the act> — a latch is present.
           Name the entry or the field, then the act from the list above, on
           that first line. This FAILS this node deliberately, so the run halts
-          before anything is paid for triage.
+          before recheck and the gate.
         - NOT READY <what is still in flight> — the 15 minutes ran out with
           only self-resolving conditions outstanding; name the entry and its
           current status. This also FAILS; the difference from LATCHED is the
@@ -427,12 +407,11 @@ nodes:
           settles, LATCHED means do the named act first.
       LATCHED and NOT READY are two words for two different next actions. Do
       not write NOT READY over a latch — that is the mistake this grammar
-      exists to stop, and it once spent fourteen minutes polling for a review
-      a rate-limited bot was never going to submit.
+      exists to stop.
       Anything you need to qualify — a check that had nothing to report, a
       caveat, a note — goes AFTER the verdict, never before it: a line of
-      context ahead of the token fails this node even when both conditions
-      hold.
+      context ahead of the token fails this node even when the condition
+      holds.
       You have 15 minutes, and you count them on `now`, never in reads: a
       read costs seconds, so a count of them measures nothing. Start no watch
       once `now` is 8 minutes past your first read, because a watch started
@@ -451,219 +430,46 @@ nodes:
     # Same shape as verify's: anchored, but tolerant of leading emphasis.
     # Three tokens, one of them in the pattern. LATCHED and NOT READY are both
     # written by the prompt and matched by nothing, which is how this graph
-    # halts on purpose — the same shape as triage's BLOCKED. They are two
-    # tokens rather than one because they are two different next actions, and
-    # the operator must be able to tell them apart from the first word of the
-    # artifact rather than from a paragraph inside it. Note that `NOT READY`
-    # is rejected by POSITION, not by a negative rule: `N` is not in the
-    # decoration class, so the anchor never reaches the `READY` inside it.
+    # halts on purpose. They are two tokens rather than one because they are
+    # two different next actions, and the operator must be able to tell them
+    # apart from the first word of the artifact rather than from a paragraph
+    # inside it. Note that `NOT READY` is rejected by POSITION, not by a
+    # negative rule: `N` is not in the decoration class, so the anchor never
+    # reaches the `READY` inside it.
     success_check: { exit_zero: true, result_matches: '^[*_`\s]*READY' }
 
-  - id: triage
-    type: claude-run
-    depends_on: [ready-and-wait]
-    cwd: "{{ inputs.repo }}"
-    prompt: |
-      Triage every CodeRabbit review comment on PR #{{ inputs.pr }}.
-      FIRST, before anything else and whatever the comments turn out to be,
-      build the throwaway checkout of the PR head. The engine checks it
-      after you answer, even for `TRIAGED 0`. Run each command on its own;
-      act in it with `git -C <dir> …` / `make -C <dir> …`. Below, SHA stands
-      for the 40-hex commit step 2 printed, and OLD for the one step 0
-      printed; type the actual value in its place.
-        0. Clear any leftover from an earlier attempt:
-           `git -C /tmp/shepherd-triage-{{ inputs.pr }} rev-parse --verify --quiet refs/worktree/omg-shepherd-sha`;
-           if it printed a SHA (OLD),
-           `git update-ref -d refs/omg-shepherd/pr-{{ inputs.pr }}/OLD`.
-           Then `git worktree remove --force /tmp/shepherd-triage-{{ inputs.pr }}`.
-           These error when there is nothing to remove; that is expected.
-        1. `gh pr view {{ inputs.pr }} --json headRefName --jq .headRefName`
-           — the PR's branch, BRANCH.
-        2. `gh pr view {{ inputs.pr }} --json headRefOid --jq .headRefOid`
-           — the PR head, SHA.
-        3. `git fetch origin +pull/{{ inputs.pr }}/head:refs/omg-shepherd/pr-{{ inputs.pr }}/SHA`
-        4. `git rev-parse refs/omg-shepherd/pr-{{ inputs.pr }}/SHA` must
-           print SHA. If it prints anything else, the head moved mid-fetch:
-           `git update-ref -d refs/omg-shepherd/pr-{{ inputs.pr }}/SHA`, then
-           redo steps 2-4 ONCE with the new SHA. If it still does not match,
-           delete that ref the same way and answer BLOCKED naming the moving
-           head.
-        5. `git worktree add --detach /tmp/shepherd-triage-{{ inputs.pr }} SHA`
-           — detached at the SHA itself, never on the ref and never on git's
-           last-fetched pointer, which a concurrent fetch can move.
-        6. Record what you fetched, in the worktree's own per-worktree ref:
-           `git -C /tmp/shepherd-triage-{{ inputs.pr }} update-ref refs/worktree/omg-shepherd-sha SHA`
-        7. `gh pr view {{ inputs.pr }} --json isCrossRepository --jq .isCrossRepository`
-           — continue ONLY if the command succeeded and printed exactly
-           `false`. Anything else (`true`, an error, empty or unexpected
-           output) means the PR may come from a fork, and pushing BRANCH
-           would create or move a same-named branch in the BASE
-           repository. Do NOT push and apply nothing; answer BLOCKED fork PR.
-           First clean up:
-           `git worktree remove --force /tmp/shepherd-triage-{{ inputs.pr }}`
-           and `git update-ref -d refs/omg-shepherd/pr-{{ inputs.pr }}/SHA`.
-           These may error when there is nothing to remove; that is expected.
-           Then reply with a first line that starts `BLOCKED fork PR`
-           followed by the reason, and stop.
-      Then list every comment:
-      `gh api repos/{owner}/{repo}/pulls/{{ inputs.pr }}/comments` plus the
-      review bodies from `gh pr view {{ inputs.pr }} --json reviews`. If
-      there are zero comments, reply `TRIAGED 0`, then on the next line
-      `coderabbit-answered-through: none`, and stop.
-      For each comment, do exactly one of:
-        - Mechanical and within the PR's scope → apply it in
-          /tmp/shepherd-triage-{{ inputs.pr }}, run the repo's checks
-          (`make -C /tmp/shepherd-triage-{{ inputs.pr }} local` —
-          SYNCHRONOUSLY, waiting for the exit code, never in the
-          background), commit there staging ONLY the files you changed by
-          explicit path (`git -C /tmp/shepherd-triage-{{ inputs.pr }} add
-          <path> ...` — never `git add -A`/`.`/`-u`), and push — only
-          when step 7 succeeded and printed exactly `false`. The worktree
-          is detached, so push HEAD to the branch by its full ref name:
-          `git -C /tmp/shepherd-triage-{{ inputs.pr }} push origin HEAD:refs/heads/BRANCH`.
-        - You disagree, or it is out of the PR's scope → reply to that
-          comment via `gh api` with a one-sentence reason.
-      After any push, before you answer, confirm GitHub has your commit as
-      the head: `gh pr view {{ inputs.pr }} --json headRefOid --jq .headRefOid`
-      must equal `git -C /tmp/shepherd-triage-{{ inputs.pr }} rev-parse HEAD`.
-      If it does not (re-read once; GitHub can lag a push by seconds),
-      answer BLOCKED naming both SHAs.
-      On TRIAGED, LEAVE the worktree and the ref in place — do NOT remove
-      them. The engine checks the worktree after you answer and then removes
-      it and the ref itself.
-      On BLOCKED, the engine check never runs, so clean up yourself before
-      you answer: `git worktree remove --force /tmp/shepherd-triage-{{ inputs.pr }}`
-      and `git update-ref -d refs/omg-shepherd/pr-{{ inputs.pr }}/SHA`.
-      Either may error when there is nothing to remove; that is expected.
-      HARD limits: do NOT weaken or delete tests, and do NOT change
-      behavior beyond what a comment literally asks — anything bigger is
-      the operator's call, not this node's.
-      Every comment must have been actioned BEFORE you reply. Your FINAL
-      reply IS the verdict: this node's turn ends the moment you reply, so
-      a comment you plan to get to afterwards is a comment nobody ever
-      handles. Never end on "the rest to follow".
-      The reply's FIRST LINE is the verdict and holds nothing else: the
-      bare token TRIAGED, a space, and the number of comments you actioned
-      — `TRIAGED 7`, or `TRIAGED 0` when the PR has none — then a NEWLINE.
-      Those characters FIRST, with no markdown emphasis (`**TRIAGED**` is
-      WRONG), no heading, no preamble, and nothing after the number on that
-      line: not a unit, not a qualifier, not `of`. A count you have to
-      qualify ("3 of 7 so far") is not a verdict, it is a progress report,
-      and this node has no progress to report — only an outcome. The triage
-      table starts on the SECOND line: one row per comment → the action
-      taken (applied in <commit> / replied: <reason>).
-      After the table, ONE more line in exactly this form, which recheck
-      reads:
-        coderabbit-answered-through: <T>
-      where <T> is the `submittedAt` of the NEWEST coderabbitai review whose
-      comments you read and answered with a reply — COPIED verbatim, RFC3339
-      as gh printed it, from the `submittedAt` field of that review in your
-      `gh pr view {{ inputs.pr }} --json reviews` output (a review whose
-      `author.login` is coderabbitai). NEVER take <T> from your own clock, from
-      `now`, or from a comment's time: recheck accepts it only if it equals a
-      real coderabbitai review's `submittedAt`. If you replied to no CodeRabbit
-      thread — `TRIAGED 0`, only human comments, or every CodeRabbit comment
-      applied by a pushed commit — write instead:
-        coderabbit-answered-through: none
-      Anything you need to qualify goes in that table or below it, never
-      above the first line: a line of context ahead of the token fails this
-      node even when every comment was actioned. If you could not
-      finish, do NOT write TRIAGED: start with a bare BLOCKED and what
-      stopped you, so the run halts before the merge gate instead of
-      passing it.
-    allowed_tools: [Read, Edit, "Bash(gh *)", "Bash(git *)", "Bash(make *)"]
-    permission_mode: dontAsk
-    timeout: 45m
-    handoff: artifact
-    # The count is the payload — but a count alone is NOT the assertion the
-    # node needs, because a partial count is still a count: `TRIAGED 3 of 7
-    # so far — the rest to follow` is the very promise this exists to
-    # reject, and it satisfies "TRIAGED then a digit". So the pattern pins
-    # the whole FIRST LINE to token-and-number: the number must be followed
-    # by a newline (or the end of the reply), which leaves nowhere to put
-    # the "of 7 so far" that turns an outcome back into a progress report.
-    # Hence the narrow trailing class — spaces and emphasis, deliberately
-    # NOT `\s`, which would swallow the newline the pin depends on.
-    # Anchored and markdown-tolerant (see DESIGN.md "Verdict patterns").
-    #
-    # `verify` is the same engine check as verify's (#360), on triage's own
-    # worktree. After a legitimate push the PR's headRefOid equals the
-    # worktree HEAD, so it passes. Without a push HEAD is still the fetched
-    # SHA, which equals headRefOid unless someone else moved the head — and
-    # then failing is correct.
-    #
-    # `BLOCKED fork PR` (step 7) matches nothing here on purpose: like every
-    # other BLOCKED it fails the node, so a fork PR halts before the merge gate.
-    #
-    # The `coderabbit-answered-through:` line after the table (#382) is for
-    # recheck, not for this pattern, which reads the first line only. It is the
-    # `submittedAt` of the newest CodeRabbit review triage answered by reply,
-    # and recheck accepts it only when it equals a real bot review's `at`.
-    success_check:
-      exit_zero: true
-      result_matches: '^[*_`\s]*TRIAGED[*_`\s:]*[0-9]+[*_` \t]*(\n|$)'
-      verify:
-        timeout: 1m
-        command: |
-          trap 'st=$?; rec=$(git -C "/tmp/shepherd-triage-{{ inputs.pr }}" rev-parse --verify --quiet refs/worktree/omg-shepherd-sha 2>/dev/null); git worktree remove --force "/tmp/shepherd-triage-{{ inputs.pr }}" >/dev/null 2>&1; [ -n "$rec" ] && git update-ref -d "refs/omg-shepherd/pr-{{ inputs.pr }}/$rec" >/dev/null 2>&1; exit $st' EXIT
-          say() { printf 'triage check (#360): %s\n' "$*"; }
-          pr="{{ inputs.pr }}" dir="/tmp/shepherd-triage-{{ inputs.pr }}"
-          [ -d "$dir" ] || { say "FAIL: no worktree at $dir"; exit 1; }
-          head=$(git -C "$dir" rev-parse HEAD 2>/dev/null) || { say "FAIL: git rev-parse HEAD failed in $dir"; exit 1; }
-          want=$(gh pr view "$pr" --json headRefOid --jq .headRefOid 2>/dev/null) || { say "FAIL: gh pr view $pr exited $?"; exit 1; }
-          [ -n "$want" ] || { say "FAIL: gh printed no head for PR #$pr"; exit 1; }
-          [ "$head" = "$want" ] || { say "FAIL: worktree HEAD $head, PR #$pr head is $want"; exit 1; }
-          say "PASS: worktree HEAD is PR #$pr head $head"
-
-  # The re-wait, and why it is an ordinary node rather than a feedback arc.
+  # The judgment the gate approves, and why it is a node of its own.
   #
-  # When triage pushes a fix, GitHub restarts the `test` check and sends
-  # CodeRabbit back for an incremental review — both of which ready-and-wait
-  # already waited out, on the SHA that push replaced. Without this node the
-  # graph asks the human at the gate to perform the wait the graph exists to
-  # perform, and the observed failure is not that the human refuses — it is
-  # that `merge` meets the restarted check itself. Five runs between 2026-08-04
-  # and 2026-08-08 hit it, and the loud shape was the rare one:
-  #   - THREE times merge answered WITHHELD to the review this push restarted,
-  #     which PASSES, so the run ended green having merged nothing —
-  #     20260804-170325 (PR #111) and 20260807-154947 (PR #137), both on a
-  #     re-review still PENDING on the triage commit; 20260807-144230 (PR #134),
-  #     on a new CHANGES_REQUESTED against it.
-  #   - ONCE it waited in the foreground instead, ran out of turn, and answered
-  #     with a promise ("checks are still running ... waiting in the foreground
-  #     until they conclude"), which the anchored verdict correctly rejected, so
-  #     the run halted — 20260808-004132 (PR #137).
-  #   - ONCE that same promise PASSED, because it predates the anchor: merge's
-  #     success_check was `exit_zero` alone — 20260804-143531 (PR #107). That is
-  #     the run the header's "git pull did not move" sentence is about.
-  # Three of the five are therefore the quiet failure, not the halt: the graph
-  # went green and shipped nothing.
+  # ready-and-wait waited out CI, but the gate approves a SHA, and what the
+  # gate needs to know about that SHA is more than CI: whether the independent
+  # reviewer approved THAT commit (#463), whether anyone holds an open request
+  # for changes, and how many review conversations `merge` will have to
+  # resolve. recheck reads all of it on the head as it stands right before the
+  # gate, and says which SHA it judged. Nothing in this graph pushes, but a
+  # person or another agent may; if the head moved since ready-and-wait, its
+  # checks restarted, and recheck waits them out again on the new head.
   #
-  # It cannot be a `feedback:` arc, for two independent reasons, both checked
-  # against the code and not just the ADRs:
-  #   - an arc fires only on a JUDGMENT FAILURE OF THE DECLARING NODE
-  #     (`schedule.judgeFeedback` returns early unless `node.Feedback != nil`
-  #     AND `isJudgmentFailure(cause)`; ADR 0010, "What fires the arc"). The
-  #     thing that must re-open the wait is triage SUCCEEDING with a push —
-  #     which is a PASS, and a PASS fires nothing.
-  #   - load rule 4 forbids a gate anywhere in a loop body
-  #     (`graph.validateFeedback`: `member.Type == TypeGate` is a
-  #     GraphValidationError, because replaying a recorded decision on a later
-  #     round would re-approve a round the human never saw). An arc declared on
-  #     `merge` and aimed back before triage would pull approve-merge into the
-  #     body, so the graph would not load at all.
-  # A wait that must happen every time a fix lands is not failure recovery. It
-  # is a step, so it is a node.
+  # The approval line is matched mechanically, inside the read: the jq
+  # projection keeps every comment line that starts with `Reviewed-by:` and
+  # carries a 7-40 character hex token IMMEDIATELY followed by one space and the
+  # word `approved`, and computes `names_head` — whether such a token is a
+  # case-insensitive prefix of the head SHA. Only the token directly before
+  # `approved` counts, so `30b7665 not approved` is no approval and a SHA quoted
+  # later on the line (`delta since 4f7785b`) is not the one judged. The node
+  # judges that boolean rather than comparing hex by eye. What the line proves
+  # is limited, and the prompt says so: the comment AUTHOR is not checked,
+  # because every agent posts through the same GitHub account, so the line is
+  # the reviewer's word and not GitHub's. A missing line for the head is a
+  # LATCH, not a wait: the reviewer posts it, the clock does not.
   #
-  # Three verdicts, and the third is the reason this is not two. "Concluded
-  # green" and "did not conclude" are not the whole space either, which is what
-  # the 2026-08-11 revision of this node is about. The checks may still be
-  # pending when the timeout runs out, and that outcome is neither a pass nor a
-  # judgment that anything is wrong. Collapsing it into RECHECKED merges a PR
-  # nothing has checked; collapsing it into the halting verdict stops a run over
-  # checks that were merely slow, discarding a whole paid pipeline. So it gets
-  # its own token, UNSETTLED, which PASSES — it is the one verdict that reaches
-  # merge's WITHHELD fallback, and it is the only thing that may.
+  # Three verdicts, and the third is the reason this is not two. The checks
+  # may still be pending when the timeout runs out, and that outcome is
+  # neither a pass nor a judgment that anything is wrong. Collapsing it into
+  # RECHECKED merges a PR nothing has checked; collapsing it into the halting
+  # verdict stops a run over checks that were merely slow, discarding a whole
+  # paid pipeline. So it gets its own token, UNSETTLED, which PASSES — it is
+  # the one verdict that reaches merge's WITHHELD fallback, and it is the only
+  # thing that may.
   #
   # The honest cost of a passing UNSETTLED: a node that replies it without
   # waiting is not caught by the pattern. What that buys is bounded, though —
@@ -673,117 +479,133 @@ nodes:
   # premature answer would be expensive, and that is the token the wait is
   # actually protecting.
   #
-  # What the halting verdict is called, and why it changed. It used to be
-  # BLOCKED and to mean RED — "a judgment that something is WRONG with the code
-  # being merged". That framing filed the wrong things in both directions. A
-  # workflow run stuck on ACTION_REQUIRED halted as if the code were bad, when
-  # what it needed was a click; and four conditions that need an operator and
-  # nothing else — a required context with no reporter, a run awaiting a
-  # maintainer's approval, a bot that will not review again until asked, a
-  # branch that conflicts with its base — were polled for twenty minutes and
-  # then passed to the gate as UNSETTLED, which says "wait longer" about things
-  # no waiting reaches. The axis that actually matters is not red-vs-slow, it is
-  # LATCHED-vs-SELF-RESOLVING: will the clock clear this, or will only a person?
-  # So the token is LATCHED, it carries the ACT that clears it, and it is
-  # absent from the pattern exactly as BLOCKED was, so the run still halts.
-  # `triage` keeps its own BLOCKED for a different thing — "I could not finish
-  # my own work" — and the two no longer share a word.
-  #
-  # The asymmetry between LATCHED and UNSETTLED is deliberate, and it is worth
-  # stating rather than leaving to be inferred, because LATCHED is the LIKELIER
-  # of the two: CodeRabbit re-requesting changes on the fix triage just pushed
-  # is an ordinary post-triage outcome, not an exotic one — it happened four
-  # times on 2026-08-10 and 2026-08-11 alone. A latch has nothing for the
+  # The halting verdict is LATCHED, and it carries the ACT that clears it. The
+  # axis that matters is not red-vs-slow, it is LATCHED-vs-SELF-RESOLVING: will
+  # the clock clear this, or will only a person? A latch has nothing for the
   # operator to DECIDE at a gate: there is an act, and until someone performs
-  # it nothing lands, so a gate over it is a question with one answer. A timeout
-  # over something still moving is the operator's call and reaches the gate.
-  # That is why one halts and the other passes, even though halting discards the
-  # same paid pipeline in both cases. ADR 0021 is the rule this instantiates.
+  # it nothing lands, so a gate over it is a question with one answer. A
+  # timeout over something still moving is the operator's call and reaches the
+  # gate. That is why one halts and the other passes, even though halting
+  # discards the same paid pipeline in both cases. ADR 0021 is the rule this
+  # instantiates.
   #
-  # One CodeRabbit CHANGES_REQUESTED is NOT a latch, and it is the one triage
-  # already acted on (#382). When triage answers that review by REPLYING, with
-  # no push, the bot reads the replies and re-reviews the same commit on its
-  # own: run 20261013-003719 (PR #381) latched at 00:43:15 on a review triage had
-  # answered a minute earlier, and CodeRabbit APPROVED at 00:43:23. So triage
-  # ends its report with `coderabbit-answered-through: <T>` — the `submittedAt`
-  # of the newest bot review it answered, copied from gh, never a clock — and
-  # recheck treats a CHANGES_REQUESTED on `head` with `at` <= <T> as
-  # SELF-RESOLVING: it re-reads until a newer APPROVED (green) or
-  # CHANGES_REQUESTED (LATCHED) arrives, and answers UNSETTLED if neither does
-  # in its budget. A COMMENTED does not settle it — on GitHub it does not clear
-  # a CHANGES_REQUESTED — and a <T> equal to no real bot review's `at` counts
-  # as absent, so a made-up timestamp latches exactly as before. LATCHED itself
-  # is unchanged: still out of the pattern, still a halt.
-  #
-  # A word on what this node does NOT do: it judges the SHA, not the content of
-  # the review on it. An incremental review that COMMENTS on triage's fix passes
-  # — see the header. Routing those back through triage would need an arc the
-  # graph cannot express (same two reasons as above), so they are the operator's
-  # to read at the gate.
+  # Unresolved review threads are read here, paginated as merge reads them.
+  # main requires conversation resolution, and `merge` resolves after the
+  # gate ONLY the threads whose first comment's author is coderabbitai — their
+  # count is on recheck's first line so the operator sees, before approving,
+  # how many conversations the merge will close on their behalf. Any other
+  # unresolved thread may be a person's word: the owner comments through the
+  # same GitHub account as the agents, so the author field cannot rule that
+  # out, and the engine never resolves a person's conversation. recheck
+  # answers UNSETTLED over one and lists it (author, url). That is a passing
+  # token on purpose, not LATCHED: the operator sees the thread at the gate,
+  # and merge answers UNSETTLED with WITHHELD, as it always has.
   - id: recheck
     type: claude-run
-    depends_on: [triage]
+    depends_on: [ready-and-wait]
     cwd: "{{ inputs.repo }}"
     prompt: |
-      Triage reported:
-      {{ artifacts.triage | inline }}
+      Judge PR #{{ inputs.pr }} on its CURRENT head SHA, and say which SHA you
+      judged. Its CI must be green, an independent reviewer must have approved
+      that very commit, and nobody but CodeRabbit may hold an open request for
+      changes. If the head moved since ready-and-wait, its checks restarted:
+      wait them out again on the new head.
 
-      If triage PUSHED a fix, the GitHub `test` check and CodeRabbit's review
-      that ready-and-wait waited out concluded on a SHA that no longer exists
-      on this PR. Wait them out again on the FINAL SHA, and say which SHA you
-      judged.
-
-      One read gives you everything, and it is the same read ready-and-wait
-      made earlier. Project it down to the fields the rules below actually use
-      — the raw `reviews` and `comments` arrays carry every body, which is
-      kilobytes per read of text no rule reads:
+      One read gives you everything but the review threads. Project it down to
+      the fields the rules below actually use — the raw `reviews` and
+      `comments` arrays carry every body, which is kilobytes per read of text
+      no rule reads:
         gh pr view {{ inputs.pr }} \
           --json headRefOid,statusCheckRollup,reviewDecision,mergeStateStatus,reviews,comments \
-          --jq '{now: (now | todate),
-                 head: .headRefOid,
-                 review_decision: .reviewDecision,
-                 merge_state: .mergeStateStatus,
-                 checks: [.statusCheckRollup[] | {name: (.name // .context), status, conclusion, state}],
-                 reviews: [.reviews[] | {who: .author.login, oid: .commit.oid,
-                                         state, at: .submittedAt}],
-                 last_bot_note: ([.comments[] | select(.author.login == "coderabbitai")] | last
-                                 | {at: .createdAt,
-                                    limited: ((.body // "") | test("review limit|rate limit"; "i")),
-                                    excerpt: ((.body // "") | gsub("<!--[^>]*-->"; "")
-                                              | (([scan("(?i).{0,40}(?:review limit|rate limit).{0,240}"; "m")] | first)
-                                                 // (sub("^\\s+"; "") | .[0:240])))})}'
-      `head` IS the final SHA; `checks` is the rollup of that same head commit;
-      and every review carries the `who` who left it and the `oid` it was
-      submitted against — so "CodeRabbit reviewed the FINAL SHA" and "somebody
-      else is asking for changes" are both comparisons you can make, not
-      guesses you have to take. The `excerpt` is the region AROUND the
-      rate-limit phrase rather than the head of the comment, because the bot's
-      notice sits ten lines under a walkthrough image. `now` is the moment of
-      the read itself. It is the clock every wait budget below is measured
-      on, and nothing else in your grant tells the time.
+          --jq '.headRefOid as $head
+                | {now: (now | todate),
+                   head: $head,
+                   review_decision: .reviewDecision,
+                   merge_state: .mergeStateStatus,
+                   checks: [.statusCheckRollup[] | {name: (.name // .context), status, conclusion, state}
+                            | select((.name // "") | test("coderabbit"; "i") | not)],
+                   reviews: [.reviews[] | {who: .author.login, oid: .commit.oid,
+                                           state, at: .submittedAt}],
+                   approvals: [.comments[] | .createdAt as $at
+                               | (.body // "") | split("\n")[] | sub("\r$"; "")
+                               | select(test("^Reviewed-by:") and test("\\b[0-9a-fA-F]{7,40} approved\\b"))
+                               | {at: $at, line: .[0:200],
+                                  names_head: any(scan("\\b([0-9a-fA-F]{7,40}) approved\\b")[0];
+                                                  ascii_downcase as $t | $head | ascii_downcase | startswith($t))}]}'
+      `head` IS the SHA you judge; `checks` is the rollup of that same head
+      commit; every review carries the `who` who left it and the `oid` it was
+      submitted against. `now` is the moment of the read itself. It is the
+      clock every wait budget below is measured on, and nothing else in your
+      grant tells the time.
 
-      `reviews` covers EVERY reviewer, not just the bot. Filtering it down to
-      `coderabbitai` is what let a human's CHANGES_REQUESTED reach `merge`
-      labelled RECHECKED — not a hang but a merge, and the reason `who` is in
-      the projection.
-      `review_decision` is GitHub's rollup of that same list, and you REPORT it
-      rather than judge by it, because it answers a coarser question than this
-      node asks. It is PR-LEVEL and never scoped to a SHA, and a COMMENTED
-      review does not clear a CHANGES_REQUESTED — so it stays set over a review
-      a later push superseded. PR #145 merged correctly with `review_decision`
-      CHANGES_REQUESTED: the only request for changes sat on a commit that no
-      longer existed, and the act that field would have named — resolve the
-      threads and re-request — had already been performed, answered COMMENTED,
-      and left the field exactly where it was. A verdict whose named act cannot
-      clear it is the failure ADR 0021 exists to stop, so the judgment below is
-      made PER REVIEWER: who is asking, and about which commit.
+      `checks` leaves out every entry whose name or context contains
+      "CodeRabbit", in any case. That is on purpose: CodeRabbit is advisory
+      here, so nothing waits for its status and nothing judges it. Do not add
+      it back, and do not judge coderabbitai's reviews or comments either way:
+      a CodeRabbit CHANGES_REQUESTED latches nothing, and its APPROVED counts
+      for nothing.
+
+      `approvals` holds every comment line that starts with `Reviewed-by:` and
+      carries a 7-40 character hex token IMMEDIATELY followed by one space and
+      the word `approved` — `Reviewed-by: reviewer (Codex) — 4f7785b approved.`
+      is the shape, and text may follow `approved`. A line saying `4f7785b not
+      approved` or `4f7785b unapproved`, or naming the SHA only after the word,
+      is not an approval line at all. `names_head` is true when the token
+      directly before `approved` is a case-insensitive prefix of `head`,
+      computed by the read itself, so judge that field rather than comparing hex
+      by eye. A line naming an OLDER SHA has `names_head` false and does NOT
+      count: it approved a commit nobody is merging. The comment's AUTHOR is not
+      checked, and cannot be: every agent posts through the same GitHub account,
+      so the author field cannot tell the reviewer from anyone else.
+
+      `reviews` covers EVERY reviewer. `review_decision` is GitHub's rollup of
+      that same list, and you REPORT it rather than judge by it, because it
+      answers a coarser question than this node asks. It is PR-LEVEL and never
+      scoped to a SHA, a COMMENTED review does not clear a CHANGES_REQUESTED,
+      and an advisory CodeRabbit CHANGES_REQUESTED sets it as readily as a
+      person's does. So the judgment below is made PER REVIEWER: who is asking,
+      and about which commit.
       `merge_state` is GitHub's mergeability: CLEAN, BEHIND (base moved),
       BLOCKED (branch protection wants something), UNSTABLE (a non-required
       check is unhappy), HAS_HOOKS, DIRTY (conflicts with base), DRAFT, or
       UNKNOWN while GitHub is still computing it.
 
+      Then read the unresolved review threads, so the operator sees them at
+      the gate. One command, as written:
+        gh api graphql \
+          -f query='query($owner: String!, $repo: String!, $pr: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved path comments(first: 1) { nodes { url author { login } } } } } } } }' \
+          -F owner='{owner}' -F repo='{repo}' -F pr={{ inputs.pr }} \
+          --jq '.data.repository.pullRequest.reviewThreads
+                | {has_next_page: .pageInfo.hasNextPage, end_cursor: .pageInfo.endCursor,
+                   unresolved: [.nodes[] | select(.isResolved | not)
+                                | (.comments.nodes[0] // {}) as $first
+                                | {id, path, url: $first.url, author: $first.author.login,
+                                   coderabbit: ($first.author.login == "coderabbitai")}]}'
+      If `has_next_page` is true, run it again with `-F after=<end_cursor>`
+      appended, until it is false. `unresolved`, across every page, is every
+      unresolved thread with the `author` and `url` of its first comment;
+      `coderabbit` is true when that author is `coderabbitai`.
+        - A thread whose `coderabbit` is true you only COUNT: `merge` resolves
+          those after the gate, and they never fail this node.
+        - A thread whose `coderabbit` is false was started by somebody else.
+          The owner comments through the same GitHub account the agents use,
+          so it may be a person's word, and the engine never resolves a
+          person's conversation. If ANY such thread is unresolved, your
+          verdict is UNSETTLED <sha> — not RECHECKED, however green the rest
+          is — unless a latch below answers LATCHED first. It is not a wait:
+          answer at once. After the first line, list each such thread as
+          author and url, and say the conversation must be resolved by a
+          person before merging.
+      Read the threads again on your LAST read before you answer RECHECKED: a
+      thread opened while you waited counts.
+      If the command fails, report the count as `unknown` and carry on — that
+      does not fail this node, and `merge` lists the threads again itself and
+      withholds over any it may not resolve. This node only READS: your grant
+      admits any `gh api graphql`, mutations included, and you must not
+      resolve a thread or change anything here.
+
       A rollup entry is either a check run (it has `status` and `conclusion`)
-      or a status context (it has `state`). Classify EVERY entry:
+      or a status context (it has `state`). Classify EVERY entry of `checks`:
         - finished and good — `status` is COMPLETED and `conclusion` is
           SUCCESS, SKIPPED or NEUTRAL; or `state` is SUCCESS.
         - finished and bad — `status` is COMPLETED with any OTHER conclusion
@@ -797,26 +619,17 @@ nodes:
       where an earlier draft of this node looked only at `test`, and a red one
       of the other two would have been reported green.
 
-      GREEN means ALL THREE of these hold on `head`:
-        - every entry of `checks` is finished and good,
+      GREEN means ALL FOUR of these hold on `head`:
+        - `checks` is not empty and every entry of it is finished and good,
+        - some entry of `approvals` has `names_head` true — an approval line
+          naming the head SHA,
         - no reviewer OTHER than coderabbitai holds an OPEN request for changes
           — for each such person, their latest CHANGES_REQUESTED is followed by
           an APPROVED from that SAME person, and
-        - coderabbitai's LATEST review on `head` — among the reviews whose
-          `oid` equals `head`, the one with the greatest `at` — is not
-          CHANGES_REQUESTED. Recency is the whole rule, not an "is there an
-          approval somewhere" search: a PR routinely collects several reviews
-          against one commit, and a CHANGES_REQUESTED landing after an
-          APPROVED is CodeRabbit changing its mind, which is the answer that
-          counts. A "review in progress" placeholder comment is not a
-          submitted review and is not in this list.
-      Those last two rules differ on purpose, and the difference is who
-      re-reviews WITHOUT being asked. CodeRabbit reviews every push, so its word
-      on `head` is its current word and an older CHANGES_REQUESTED on a replaced
-      commit is spent — which is why the bot's rule is SHA-scoped. A person does
-      not: theirs stands on whatever commit it was left against until that
-      person approves or a maintainer dismisses it, so the SHA is not what
-      settles it, and the act that clears it is a different act.
+        - every unresolved review thread has `coderabbit` true.
+      A person's request for changes is not SHA-scoped: it stands on whatever
+      commit it was left against until that person approves or a
+      maintainer dismisses it, so a push does not settle it.
       `merge_state` does not decide GREEN — it is mechanics, and you REPORT it
       rather than judge it, with the one exception below (DIRTY and DRAFT are
       latches). BEHIND, BLOCKED, UNSTABLE and HAS_HOOKS on an otherwise green
@@ -830,135 +643,78 @@ nodes:
       Now the part that decides whether you WAIT AT ALL. Not everything
       unfinished is slow. A condition is SELF-RESOLVING when a machine already
       at work will clear it with nobody doing anything: a check run IN_PROGRESS,
-      a status context PENDING, `merge_state` UNKNOWN, a "review in progress"
-      placeholder. Those are what a wait is FOR.
+      a status context PENDING, `merge_state` UNKNOWN. Those are what a wait is
+      FOR.
       A condition is LATCHED when the clock will never clear it, because what
       clears it is an ACT by a person. Waiting on one spends the whole timeout
       to learn nothing. Answer LATCHED at once — zero waits — for any of:
+        - no entry of `approvals` has `names_head` true → `unblock:` the
+          reviewer posts an approval line for <sha>, the head you judged. If an
+          older line exists, name the SHA it approved, so the operator sees the
+          review is one push behind rather than missing.
         - a `checks` entry finished and BAD → read that job's log; fix and
           push. That is a fresh run of this graph, not a wait.
         - a `checks` entry whose `conclusion` is ACTION_REQUIRED → approve the
           workflow run or deployment in the repo's Actions tab. (This is a
           latch, not a verdict on the code — it is finished-and-bad by the
           rollup rule, and the act, not the code, is what it needs.)
-        - coderabbitai's LATEST review on `head` is CHANGES_REQUESTED → read
-          the review. Resolve the threads or push a fix, then re-request the
-          review (`@coderabbitai review`). The bot reviews what it is asked to,
-          so this one does clear from that act. ONE exception, below: a review
-          triage already answered without pushing is SELF-RESOLVING, not
-          LATCHED.
         - a reviewer OTHER than coderabbitai holds an open request for changes
-          (the GREEN rule above) → read that review. This one does NOT clear
-          from a re-request or a push: `unblock:` is that reviewer re-reviewing
-          with APPROVED, or a maintainer dismissing the review. Name the person
-          and the commit their review sits on, so the act names somebody who
-          can actually perform it.
-          Neither of these two is `review_decision`: that field is set by
-          either of them and cleared by neither on its own, so a verdict
-          written off it would name an act that cannot clear it.
-          This graph does not resolve a thread or re-trigger a reviewer
-          on its own judgement: closing a reviewer's verdict is the reviewer's
-          business and the operator's, and one of the four times an operator
-          did it by hand, closing blind would have been wrong.
+          (the GREEN rule above) → read that review. It does NOT clear from a
+          re-request or a push: `unblock:` is that reviewer re-reviewing with
+          APPROVED, or a maintainer dismissing the review. Name the person and
+          the commit their review sits on, so the act names somebody who can
+          actually perform it. This is not `review_decision`: that field is
+          set by CodeRabbit too and cleared by nobody's act on its own, so a
+          verdict written off it would name an act that cannot clear it.
         - `merge_state` is DIRTY → the PR conflicts with its base: rebase or
           merge the base in, and push.
         - `merge_state` is DRAFT → `gh pr ready {{ inputs.pr }}` (ready-and-wait
           did this once already, so someone converted it back).
-        - `last_bot_note.limited` is true AND `last_bot_note.at` is NEWER than
-          the newest `at` in `reviews` — the bot's most recent word is that its
-          review limit is reached, and `excerpt` carries that notice, which
-          says "next review available in N minutes" → the clock opens the
-          WINDOW, not the review: wait the stated N minutes, then post
-          `@coderabbitai review` on the PR. Nothing arrives if nobody asks,
-          which is why waiting out the N minutes on its own is not the answer.
-          A note OLDER than the newest review is spent — the bot already
-          reviewed past that limit — and is not a latch. (`limited` is a regex
-          over the whole comment and can fire on one that merely discusses a
-          rate limit; that costs a glance, and missing a real one costs the
-          whole timeout.)
       Two conditions are only distinguishable from a self-resolving one by NOT
       MOVING: a `checks` entry stuck at QUEUED or EXPECTED (a run awaiting a
       maintainer's approval, or a required context with no reporter behind it
-      at all), and no coderabbitai review on `head` (the bot was never
-      re-invoked — a force-push does that). Each has its own bound, and
-      neither is a count of reads. A QUEUED or EXPECTED entry is pending, so
-      the watch blocks on it: if it is byte-for-byte as it started after
-      THREE watches that ran out their 5 minutes, it is LATCHED, not slow. A
-      missing review with nothing pending is the path nothing blocks on:
-      once `now` on your read is 5 minutes past `now` on the first read that
-      found it that way, with still no review on `head` and still nothing
-      pending, it is LATCHED, not slow. If the bot's own status turns up
-      PENDING in the meantime, the watch has something to block on again and
-      that 5-minute bound no longer applies. Either way, say LATCHED and name
-      the act: approve the run in the Actions tab, drop the dead required
-      context, or post `@coderabbitai review`.
-      The one exception to the bot's CHANGES_REQUESTED latch. Triage's report
-      above ends with a line `coderabbit-answered-through: <T>` or
-      `coderabbit-answered-through: none`. When triage replied to that very
-      review without pushing, CodeRabbit reads the replies and re-reviews the
-      same commit on its own, often within seconds — the latch was already
-      acted on. That CHANGES_REQUESTED is SELF-RESOLVING only if ALL THREE hold:
-        (1) triage's report carries `coderabbit-answered-through: <T>`, not
-            `none` and not missing, AND
-        (2) the CHANGES_REQUESTED review's `at` is <= <T>, AND
-        (3) its `oid` equals `head`.
-      Accept <T> only if it EQUALS, character for character, the `at` of some
-      coderabbitai review in your own read. A <T> that matches no real
-      coderabbitai review — later than every review, say, or written in
-      another format — is treated as ABSENT, and the review is LATCHED at once.
-      A CodeRabbit CHANGES_REQUESTED whose `at` is later than <T>, or one with
-      no answered-through line at all, stays LATCHED at once exactly as above:
-      the bot asked again AFTER triage answered, or nobody answered it.
-      When the exception holds, wait for a NEWER coderabbitai review on
-      `head` — one whose `at` is later than <T> — by re-making the same
-      projected `gh pr view` read (no `sleep`; this CLI refuses it), and the
-      watch below when checks are pending, inside the same wait budget below
-      on `now` — no watch started past minute 13. Only an APPROVED or a CHANGES_REQUESTED newer than <T> settles
-      it, and the newest of those decides:
-        - APPROVED → the bot's condition is green; judge every other
-          condition as normal (RECHECKED if all of them are green).
-        - CHANGES_REQUESTED → LATCHED, as above.
-      A newer COMMENTED review does NOT settle it: on GitHub a COMMENTED does
-      not clear a CHANGES_REQUESTED, so keep re-reading, and NEVER let a
-      COMMENTED resolve this case to green or RECHECKED, even though it is
-      then the bot's latest review. If no APPROVED or CHANGES_REQUESTED newer
-      than <T> has arrived by the time the budget below ends, answer
-      UNSETTLED <head> naming the unanswered re-review — never RECHECKED.
+      at all), and a `checks` that is empty (no workflow has reported on a new
+      head). Each has its own bound, and neither is a count of reads. A QUEUED
+      or EXPECTED entry is pending, so the watch blocks on it: if it is
+      byte-for-byte as it started after THREE watches that ran out their 5
+      minutes, it is LATCHED, not slow. An empty `checks` is the path nothing
+      blocks on: once `now` on your read is 5 minutes past `now` on the first
+      read that found it that way, with `checks` still empty, it is LATCHED,
+      not slow. Either way, say LATCHED and name the act: approve the run in
+      the Actions tab, or drop the dead required context.
       A latch DOMINATES: if anything is latched, the answer is LATCHED even
       when other entries are still legitimately in flight.
 
-      Do that read FIRST. If triage reported a count of zero (its first line
-      is `TRIAGED 0`, however it is decorated) and that read is already green,
-      answer immediately: nothing was pushed, so no check will restart and no
-      review will be re-requested — there is nothing to re-wait for, and
-      waiting would spend the whole timeout on a state that cannot change.
+      Do that read FIRST. If it is already green, answer immediately: there is
+      nothing to wait for, and waiting would spend the whole timeout on a state
+      that cannot change.
 
       Otherwise — and only once that read found no latch, because a latch is
       answered at once, before any wait — wait SYNCHRONOUSLY, in the foreground,
       with gh's own blocking watch. NEVER `sleep`, which this CLI refuses in the
       foreground:
         gh pr checks {{ inputs.pr }} --watch --interval 30
-      It blocks until every rollup entry — check runs AND status contexts,
-      CodeRabbit's included — has finished. Give that Bash call a 5-minute
-      timeout (300000 ms). Its exit code is NOT the verdict: whenever it
-      returns, for whatever reason, make the read above again and classify
-      THAT. If the watch died on a network error, or ran out its 5 minutes
-      with entries still pending, re-issue it. If it returns at once with
-      nothing pending while no coderabbitai review is on `head`, nothing in
-      your grant blocks on that path. That includes exiting at once with "no
-      checks reported", which is what it does before a new head has any
-      checks. The watch has nothing to wait on and there is no `sleep`, so
-      each re-read follows the last within seconds. Re-read anyway, and count
-      that wait on `now`, never in reads; it is the not-moving case above.
-      An immediate return is not a network error. NEVER background
-      anything: no `&`, no `nohup`, no run_in_background, no "I'll keep
-      polling and report back". Your FINAL reply IS the verdict, so you
-      cannot reply until the wait has actually reached one — an interim
-      report ends the node and fails it.
+      It blocks until every rollup entry — CodeRabbit's status included — has
+      finished, so issue it only while an entry of `checks` is still
+      unfinished; if the only thing pending is CodeRabbit's, there is nothing
+      to wait for. Give that Bash call a 5-minute timeout (300000 ms). Its
+      exit code is NOT the verdict: whenever it returns, for whatever reason,
+      make the read above again and classify THAT. If the watch died on a
+      network error, or ran out its 5 minutes with entries of `checks` still
+      pending, re-issue it. If `checks` is empty, nothing in your grant
+      blocks on that path: the watch exits at once with "no checks
+      reported", which is what it does before a new head has any checks, and
+      there is no `sleep`, so each re-read follows the last within seconds.
+      Re-read anyway, and count that wait on `now`, never in reads; it is the
+      not-moving case above. An immediate return is not a network error.
+      NEVER background anything: no `&`, no `nohup`, no run_in_background, no
+      "I'll keep polling and report back". Your FINAL reply IS the verdict,
+      so you cannot reply until the wait has actually reached one — an
+      interim report ends the node and fails it.
       Judge the head SHA of your LAST read, not your first: if someone pushes
-      while you wait, the final SHA moved and the checks you were watching
-      belong to a commit nobody is merging. Start the judgment over on the
-      new head.
+      while you wait, the head moved and the checks you were watching, and the
+      approval line you found, belong to a commit nobody is merging. Start the
+      judgment over on the new head.
 
       You have 20 minutes, and you count them on `now`, never in reads: a read
       costs seconds, so a count of them measures nothing. Start no watch once
@@ -973,31 +729,39 @@ nodes:
       token as the very FIRST characters, with no markdown emphasis
       (`**RECHECKED**` is WRONG), no heading, no backticks, no preamble —
       followed immediately by the 40-character head SHA you judged:
-        - RECHECKED <sha> — GREEN on <sha>: every rollup entry finished good,
-          nobody has an open request for changes, and CodeRabbit's latest word
-          on that commit is not one either. Put BOTH `mergeable: <merge_state>`
-          and `review_decision: <review_decision>` on that same first line
-          after the SHA — merge reads them, and together they are the only
-          thing that licenses `--admin` there. Report `review_decision` as GitHub
-          gave it, including a CHANGES_REQUESTED you judged spent: merge is
-          entitled to see the field you overrode and why the first line says
-          green anyway.
+        - RECHECKED <sha> — GREEN on <sha>: every rollup entry finished good, an
+          approval line names that commit, nobody but CodeRabbit has an open
+          request for changes, and every unresolved thread is coderabbitai's.
+          Put `mergeable: <merge_state>`, `review_decision: <review_decision>`
+          and `unresolved_threads: <count>` on that same first line after the
+          SHA — merge reads the first two, and together they are the only thing
+          that licenses `--admin` there; the third tells the operator how many
+          coderabbitai conversations merge will resolve. Report
+          `review_decision` as GitHub gave it, including a CHANGES_REQUESTED
+          that only CodeRabbit holds: merge is entitled to see the field you
+          overrode and why the first line says green anyway. After the first
+          line, quote the approval line you matched.
         - LATCHED <sha> — a condition on <sha> that the clock will not clear.
           Name what is stuck, then `unblock:` and the act, on that first line:
-          `LATCHED c80872c — coderabbitai CHANGES_REQUESTED; unblock: resolve
-          the review threads, then post @coderabbitai review`. This FAILS this
-          node deliberately, so the run halts here rather than offering the
-          operator a gate over a PR that cannot land.
+          `LATCHED c80872c — no approval line names c80872c (latest approves
+          4f7785b); unblock: the reviewer posts an approval line for c80872c`.
+          This FAILS this node deliberately, so the run halts here rather than
+          offering the operator a gate over a PR that cannot land.
         - UNSETTLED <sha> — the time ran out while a SELF-RESOLVING condition
-          was still moving on <sha>; name which entry and its current status
-          (or that CodeRabbit had not yet re-reviewed past the review triage
-          answered).
+          was still moving on <sha>; name which entry and its current status.
+          OR an unresolved review thread not started by coderabbitai is open:
+          `UNSETTLED c80872c — 1 unresolved review thread not started by
+          coderabbitai`, then each such thread as author and url, and that
+          the conversation must be resolved by a person before merging.
       LATCHED and UNSETTLED are the same fact — "this did not conclude" — split
       by the only question the operator actually has to answer: do I do
       something, or do I wait? That answer must be the FIRST WORD of your
       reply, not a sentence inside it. An UNSETTLED written over a latch is
       worse than useless: it costs twenty minutes, passes, and hands the
-      operator a gate over a PR nothing will ever unstick.
+      operator a gate over a PR nothing will ever unstick. The one exception
+      is the thread rule above: a conversation somebody other than
+      coderabbitai started is answered UNSETTLED, at once, so the operator
+      sees it at the gate and merge withholds over it.
       "Still polling" is not a fourth verdict, and neither is a plan to keep
       going: this node's turn ends the moment you reply, so a wait you promise
       to continue is a wait nobody runs. UNSETTLED asserts that the waiting is
@@ -1010,14 +774,18 @@ nodes:
       it: a line of context ahead of the token fails this node even when the
       wait is done.
     # Narrower than ready-and-wait's `Bash(gh *)`, which could push, merge or
-    # close: this node only reads check state, and `gh pr view` is the whole
-    # of what reading check state takes — the rollup, the head SHA and every
-    # review's commit come out of one invocation of it. There is no mutating
-    # form of `gh pr view` to be narrowed away from (`--jq` runs inside it, so
-    # the projection needs no second grant). `gh pr checks` is the wait, and
-    # it has no mutating form either. It replaced `sleep`, which the CLI
-    # refuses in the foreground, so the grant for it is gone (#295).
-    allowed_tools: ["Bash(gh pr view *)", "Bash(gh pr checks *)"]
+    # close. `gh pr view` is the whole of what reading check state takes — the
+    # rollup, the head SHA, every review's commit and the approval lines come
+    # out of one invocation of it, and it has no mutating form (`--jq` runs
+    # inside it, so the projection needs no second grant). `gh pr checks` is
+    # the wait, and it has no mutating form either. It replaced `sleep`, which
+    # the CLI refuses in the foreground, so the grant for it is gone (#295).
+    # `gh api graphql` reads the unresolved review threads, and it is the one
+    # entry here that is NOT read-only: the same prefix admits a mutation, so
+    # what keeps this node from resolving a thread is its prompt, not its
+    # grant. A prefix narrow enough to admit only the query would have to
+    # match the query text, which is not a rule worth trusting under dontAsk.
+    allowed_tools: ["Bash(gh pr view *)", "Bash(gh pr checks *)", "Bash(gh api graphql *)"]
     permission_mode: dontAsk
     # 20m, not ready-and-wait's 15m, and the extra five are not padding: the
     # prompt starts no watch past minute 13 on its own `now` clock and answers
@@ -1033,16 +801,15 @@ nodes:
     # Two of the three verdicts pass, so this is an anchored alternation like
     # merge's — but with ONE payload rule factored out of both branches rather
     # than a strong branch and a weak one: whichever way the wait ended, the
-    # node has to name the SHA it ended on. A verdict about "the checks" that
-    # cannot say which commit they ran against is the exact ambiguity this node
-    # was added to remove, so it is not admitted from either side.
+    # node has to name the SHA it ended on. A verdict that cannot say which
+    # commit it judged is the exact ambiguity this node exists to remove, so it
+    # is not admitted from either side.
     # LATCHED is deliberately absent from the alternation: a condition only a
     # person can clear is not a passing outcome here, and leaving the token out
     # of the pattern is how the run halts before the gate — the same shape as
-    # triage's BLOCKED, and the same shape as ready-and-wait's two failing
-    # tokens. What the pattern CANNOT enforce is LATCHED's second half, the
-    # `unblock:` act: a token the regex rejects is a token the regex cannot
-    # shape. That half is prompt-side only, pinned in
+    # ready-and-wait's two failing tokens. What the pattern CANNOT enforce is
+    # LATCHED's second half, the `unblock:` act: a token the regex rejects is a
+    # token the regex cannot shape. That half is prompt-side only, pinned in
     # `internal/graph/shipped_graphs_test.go` instead, and it is the honest
     # limit of "the convention is two halves" for any halting verdict.
     # Anchored and markdown-tolerant, narrow separator class (a false FAIL here
@@ -1063,35 +830,34 @@ nodes:
       exit_zero: true
       result_matches: '^[*_`\s]*(RECHECKED|UNSETTLED)[*_`\s:]+[0-9a-fA-F]{7,40}\b'
 
-  # The human gate: the run stops here with exit 2 after triage's table and
-  # recheck's verdict are in. Read them, then
+  # The human gate: the run stops here with exit 2 after recheck's verdict is
+  # in. Read it, then
   # `oh-my-graph resume <run-id> --approve approve-merge` (or
   # --reject approve-merge to end the run without merging).
   #
-  # CI and review status on the FINAL SHA is no longer yours to confirm — that
-  # is what recheck is, and its verdict names the SHA it judged, GitHub's
-  # `reviewDecision` as it found it, and the mergeability state, having judged
-  # every reviewer's own review rather than one bot's. One thing that sentence
-  # does NOT cover, because no node can: a reviewer who has not looked yet.
-  # `review_decision: REVIEW_REQUIRED` on recheck's line means nobody has
-  # approved — the merge below will refuse `--admin` over it, and whether to
-  # wait for that approval is yours.
-  # Until 2026-08-11 that sentence promised more than the
-  # node delivered: recheck filtered reviews down to one bot, so a human's
-  # CHANGES_REQUESTED reached this gate labelled RECHECKED, with the comment
-  # above telling the operator not to look. It is true now.
+  # CI, the approval line and review status on the head are no longer yours to
+  # confirm — that is what recheck is, and its verdict names the SHA it judged,
+  # GitHub's `reviewDecision` as it found it, the mergeability state and the
+  # number of unresolved coderabbitai threads. Approving here also approves
+  # merge resolving those threads on your behalf: main requires conversation
+  # resolution, and merge closes them before it merges, naming each in its
+  # report. It never resolves a thread anyone else started — recheck answers
+  # UNSETTLED over one and lists it, and merge withholds — so resolve such a
+  # conversation yourself, then run the graph again. One thing recheck does NOT
+  # cover, because no node can: a required approving review nobody has given.
+  # `review_decision: REVIEW_REQUIRED` on recheck's line means that — the merge
+  # below will refuse `--admin` over it, and whether to wait for that approval
+  # is yours.
   # What is left here is the decision the gate is for: whether this change
   # should land. One thing worth knowing before you type --approve: if recheck
-  # came back UNSETTLED, the checks never concluded on that SHA, and merge will
-  # answer WITHHELD rather than merge past them. Rejecting is the cheaper answer
-  # to UNSETTLED — it ends the run without spending merge's session — and a
-  # fresh run once CI has settled is the way back. A LATCHED recheck never
-  # reaches this gate at all: it fails the node and halts the run, and the act
-  # that unsticks the PR is on the first line of `<run-id>/failed/recheck.out`.
-  # The one CodeRabbit CHANGES_REQUESTED that is not a latch — the review triage
-  # answered by replying, without a push (#382) — reaches here as RECHECKED only
-  # once the bot APPROVED after triage's answer, and as UNSETTLED if it had not
-  # re-reviewed by the end of recheck's wait.
+  # came back UNSETTLED, the checks never concluded on that SHA or a person's
+  # conversation is still open, and merge will answer WITHHELD rather than merge
+  # past either. Rejecting is the cheaper answer to UNSETTLED — it ends the run
+  # without spending merge's session — and a fresh run once CI has settled, or
+  # once a person has resolved the thread, is the way back. A LATCHED recheck
+  # never reaches this gate at all: it fails the node and halts the run, and the
+  # act that unsticks the PR is on the first line of
+  # `<run-id>/failed/recheck.out`.
   - id: approve-merge
     type: gate
     depends_on: [recheck]
@@ -1101,27 +867,65 @@ nodes:
     depends_on: [approve-merge]
     cwd: "{{ inputs.repo }}"
     prompt: |
-      The operator has approved the merge of PR #{{ inputs.pr }}. Triage
-      reported: {{ artifacts.triage | inline }}.
+      The operator has approved the merge of PR #{{ inputs.pr }}.
       Recheck reported: {{ artifacts.recheck | inline }}.
-      Recheck is the node that waited out the whole check rollup and CodeRabbit
-      on the FINAL SHA, so you do not wait for anything and you do not re-judge
-      them. If recheck's verdict begins with UNSETTLED, its wait ran out with
-      a check still pending on that SHA: do NOT merge, do NOT wait for it
-      yourself, and answer WITHHELD naming the SHA and the check recheck left
-      pending. If it begins with RECHECKED, the checks concluded green on the
-      SHA named there and you may merge.
+      Recheck is the node that waited out the whole check rollup, found the
+      approval line for the head and read every reviewer's review on that
+      SHA, so you do not wait for anything and you do not re-judge them. If
+      recheck's verdict begins with UNSETTLED, its wait ran out with a check
+      still pending on that SHA, or it found an unresolved review thread
+      somebody other than coderabbitai started: do NOT merge, do NOT resolve
+      any thread, do NOT wait for it yourself, and answer WITHHELD naming the
+      SHA and what recheck left unsettled — the pending check, or each such
+      thread as author and url. If it begins with RECHECKED, the PR was
+      green on the SHA named there and you may merge.
+      Run every command below EXACTLY as written, one command per Bash call.
         0. Establish the state BEFORE you change it:
            `gh pr view {{ inputs.pr }} --json state,mergeCommit`. If it is
            already MERGED, a previous attempt at this node merged it and then
-           failed its own verdict check — do NOT re-enter step 1. Take the
-           merge commit SHA from that output, SKIP step 1, and do steps 2-4.
-           Confirm the SHA only AFTER step 2 has updated the remote-tracking
-           ref, with `git merge-base --is-ancestor <sha> origin/main` — a
-           check against a stale or truncated `origin/main` can miss a merge
-           that really landed and send this node into a second false FAIL.
-           Then report MERGED <sha> for the merge that already landed.
-        1. `gh pr merge {{ inputs.pr }} --squash --delete-branch`. Try the
+           failed its own verdict check — do NOT re-enter steps 1 and 2. Take
+           the merge commit SHA from that output, SKIP steps 1 and 2, and do
+           steps 3-5. Confirm the SHA only AFTER step 3 has updated the
+           remote-tracking ref, with `git merge-base --is-ancestor <sha> origin/main`
+           — a check against a stale or truncated `origin/main` can miss a
+           merge that really landed and send this node into a second false
+           FAIL. Then report MERGED <sha> for the merge that already landed.
+        1. Review conversations. main requires conversation resolution, so
+           the merge is refused while one is open — but this node resolves
+           ONLY threads whose first comment's author is coderabbitai. The
+           owner comments through the same GitHub account the agents use, so
+           a thread anyone else started may be a person's word, and the
+           engine never resolves a person's conversation. List the threads:
+             gh api graphql \
+               -f query='query($owner: String!, $repo: String!, $pr: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved path comments(first: 1) { nodes { url author { login } } } } } } } }' \
+               -F owner='{owner}' -F repo='{repo}' -F pr={{ inputs.pr }} \
+               --jq '.data.repository.pullRequest.reviewThreads
+                     | {has_next_page: .pageInfo.hasNextPage, end_cursor: .pageInfo.endCursor,
+                        unresolved: [.nodes[] | select(.isResolved | not)
+                                     | (.comments.nodes[0] // {}) as $first
+                                     | {id, path, url: $first.url, author: $first.author.login,
+                                        coderabbit: ($first.author.login == "coderabbitai")}]}'
+           If `has_next_page` is true, run it again with
+           `-F after=<end_cursor>` appended, until it is false. Read EVERY
+           page before you resolve anything. `unresolved`, across every page,
+           is every unresolved thread with the `author` and `url` of its
+           first comment; `coderabbit` is true when that author is
+           `coderabbitai`.
+           If ANY unresolved thread has `coderabbit` false, resolve NOTHING
+           and do NOT go on to step 2: answer WITHHELD naming those threads,
+           one per line as author and url, and say each must be resolved by
+           a person before merging.
+           Otherwise every unresolved thread is coderabbitai's. Resolve each
+           one, by its `id`:
+             gh api graphql \
+               -f query='mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }' \
+               -F id=<thread id>
+           and check that the response says `isResolved: true`. If listing
+           fails, or any resolution fails or does not come back resolved, do
+           NOT go on to step 2: answer WITHHELD naming the failure — the
+           command, the thread and what gh said. Name every thread you
+           resolved, as path and url, in your report.
+        2. `gh pr merge {{ inputs.pr }} --squash --delete-branch`. Try the
            plain merge FIRST, with no `--admin`. Add `--admin` only when ALL
            THREE hold: the plain merge failed on branch-protection or
            merge-queue mechanics; recheck's verdict is RECHECKED naming a
@@ -1131,19 +935,19 @@ nodes:
            protection is holding the PR because NOBODY has approved it yet, and
            BLOCKED is what it reports — `--admin` there is precisely "a way
            past a review", so the honest answer is WITHHELD naming the missing
-           approval. What makes the rest legitimate is NOT "CodeRabbit
-           concluded": it is that recheck read every reviewer's own review, not
-           one bot's, and found no OPEN request for changes — a human's
-           CHANGES_REQUESTED counts there and does not clear on a push.
-           `--admin` must never be used to get past a review. An open request
-           for changes cannot reach you — recheck answers LATCHED to it and the
-           run halts — so if you are reaching for `--admin` without a
-           `mergeable:` state to point at, the honest answer is WITHHELD naming
-           what refused the merge.
-        2. In {{ inputs.repo }}: `git pull --ff-only origin main`.
-        3. `make build` — SYNCHRONOUSLY, waiting for the exit code, never
+           approval. What makes the rest legitimate is that recheck found an
+           approval line naming the head and read every reviewer's own review,
+           finding no OPEN request for changes — a human's CHANGES_REQUESTED
+           counts there and does not clear on a push. `--admin` must never be
+           used to get past a review. An open request for changes cannot
+           reach you — recheck answers LATCHED to it and the run halts — so if
+           you are reaching for `--admin` without a `mergeable:` state to
+           point at, the honest answer is WITHHELD naming what refused the
+           merge.
+        3. In {{ inputs.repo }}: `git pull --ff-only origin main`.
+        4. `make build` — SYNCHRONOUSLY, waiting for the exit code, never
            in the background.
-        4. Prune stale local state for this PR: `git remote prune origin`,
+        5. Prune stale local state for this PR: `git remote prune origin`,
            and `git branch -d` the PR's local branch if one exists.
       Run every step in the foreground and finish all of them before you
       answer. Your FINAL reply IS the verdict: this node's turn ends the
@@ -1157,7 +961,8 @@ nodes:
       (`**MERGED**` is WRONG), no heading, no backticks, no preamble:
         - MERGED <sha> — the squash merge has landed. The merge commit SHA
           comes immediately after the token with nothing in between
-          (`MERGED 4f2a1c9`), then a one-line ledger of what shipped.
+          (`MERGED 4f2a1c9`), then a one-line ledger of what shipped, then
+          the threads step 1 resolved (path, url), one per line.
         - WITHHELD <reason> — you decided NOT to merge and the PR is still
           open. The blocking fact comes immediately after the token
           (`WITHHELD recheck left test pending on 4f2a1c9`). This is a
@@ -1166,29 +971,36 @@ nodes:
           answer — recheck is what waits, so the case that reaches here is an
           UNSETTLED recheck the operator approved over anyway, and that one
           PASSES. After a RECHECKED recheck, WITHHELD is still the honest
-          answer when the merge was refused (a denied `gh pr merge`, an
-          `--admin` you may not use), but the engine checks the PR on GitHub
-          after you reply and that node FAILS, so the run halts for the
-          operator. Do not dress a refused merge up as anything else to avoid
-          that: the halt is the point.
+          answer when the merge was refused (an unresolved thread
+          coderabbitai did not start, a thread that would not resolve, a
+          denied `gh pr merge`, an `--admin` you may not use), but the
+          engine checks the PR on GitHub after you reply and that node FAILS,
+          so the run halts for the operator. Do not dress a refused merge up
+          as anything else to avoid that: the halt is the point. Name any
+          thread you did resolve before stopping.
       "Not yet" is not a third verdict. If you are tempted to wait for
       something, the honest answer is WITHHELD naming what you are waiting
       for — the operator decides whether to re-run.
-      Anything you need to qualify — step 4 finding no local branch to
+      Anything you need to qualify — step 5 finding no local branch to
       delete, a caveat, a note — goes AFTER the verdict, never before it.
       One line of housekeeping ahead of the token failed this node after a
       real merge (run 20260807-144514, PR #135); step 0 makes the re-run of
       that mistake safe, not free — it still costs a whole session.
     # Narrower than every other node's grant: this is the one irreversible
-    # mutation in the pipeline, so the only thing it may CHANGE is the merge
-    # itself and the local state that follows it. The two read-only commands
-    # are what make a false FAIL here cost exactly one re-run, like everywhere
-    # else: without them a re-run cannot tell a PR nobody merged from one this
-    # node merged before failing its own verdict check, and blindly re-enters
+    # mutation in the pipeline, so the only things it may CHANGE are the merge
+    # itself, the review threads main requires resolved before it, and the
+    # local state that follows. The two read-only commands are what make a
+    # false FAIL here cost exactly one re-run, like everywhere else: without
+    # them a re-run cannot tell a PR nobody merged from one this node merged
+    # before failing its own verdict check, and blindly re-enters
     # `gh pr merge`. They add no mutation — see step 0 and ADR 0019.
+    # `gh api graphql` lists the review threads and resolves coderabbitai's
+    # (step 1). It admits any GraphQL call, not just those two, so the prompt
+    # is what narrows it: no prefix rule can tell one query text from another.
     allowed_tools:
       - "Bash(gh pr view *)"
       - "Bash(git merge-base *)"
+      - "Bash(gh api graphql *)"
       - "Bash(gh pr merge *)"
       - "Bash(git pull *)"
       - "Bash(git remote prune *)"
@@ -1204,7 +1016,7 @@ nodes:
     # recorded a successful merge step in the ledger, and merged nothing.
     # MERGED must carry a commit SHA: a merge that really happened leaves
     # one, a merge the node only intends does not. The SHA comes from step
-    # 2's `git pull --ff-only` range, which is the whole reason that step is
+    # 3's `git pull --ff-only` range, which is the whole reason that step is
     # inside this node's grant — narrowing it would leave the node unable to
     # produce the evidence its own verdict requires.
     #

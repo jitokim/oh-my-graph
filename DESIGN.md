@@ -298,7 +298,7 @@ the failure costs** — the shipped graphs cover all three shapes:
 |---|---|---|
 | last node | `adr-driven-dev` (`finalize`), `gated-dev` (its inline `pr`), every user of `graphs/fragments/pr-publish.yaml` (`self-dev`, `dev-review-pr`, `backlog-batch` ×2) | all the work, then fails on that node |
 | first node | `apply-flags` (`dev` applies, commits and pushes; `verify` is `permission_mode: plan` and reads only) | fails immediately, having done nothing |
-| several | `merge-shepherd` — `gh` in all five model nodes, starting with `verify`'s `gh pr view`/`gh pr diff`/`git fetch` | fails at node 1, having done nothing |
+| several | `merge-shepherd` — `gh` in all four model nodes, starting with `verify`'s `gh pr view`/`gh pr diff`/`git fetch` | fails at node 1, having done nothing |
 
 So "does the work and then fails" is only the last-node case. A graph can also
 publish from a node that is not its last (`apply-flags`), which is why the
@@ -1888,9 +1888,9 @@ So a verdict pattern is written in two halves, and both are load-bearing:
   shipped prefix verdict carries the offer: *anything you need to qualify
   goes AFTER the verdict, never before it* — as one unbroken line, so
   `grep -c "Anything you need to qualify" graphs/*.yaml graphs/fragments/*.yaml`
-  is a sweep that cannot silently miss a node. That sweep counts **31
-  declarations, covering 40 runtime nodes** — a fragment states the clause
-  once and every node citing it gets it, which is the point: eleven of the 31
+  is a sweep that cannot silently miss a node. That sweep counts **30
+  declarations, covering 39 runtime nodes** — a fragment states the clause
+  once and every node citing it gets it, which is the point: eleven of the 30
   live in `graphs/fragments/`, in eight files, and carry twenty of the nodes
   between them.
   One of the eleven is `read-and-report`, and it covers no runtime node yet:
@@ -2181,7 +2181,7 @@ meant. Note that the shaping rule binds the negative branch too: closing it
 with `\S` lets the separator class hand its own last character back as the
 reason, so `WITHHELD:` and `WITHHELD —` both pass carrying no reason at all —
 hence `[[:alnum:]]`, which the decoration a real reason is written behind
-(`**WITHHELD**: CodeRabbit has not concluded`) still reaches. Two rules keep
+(`**WITHHELD**: recheck left test pending`) still reaches. Two rules keep
 it honest. Pick tokens where neither is a prefix of the
 other and neither contains a separator a model may render differently —
 `WITHHELD` over `NOT-MERGED`, because a model told to write `NOT-MERGED` will
@@ -2198,8 +2198,10 @@ also carries a `verify` that judges what no model wrote this turn —
 `recheck`'s recorded verdict and the PR's live state on GitHub. After
 `RECHECKED <sha>` it passes only if the PR is MERGED at exactly that 40-hex
 head; after `UNSETTLED`, only if the PR is still OPEN. A `WITHHELD` after
-`RECHECKED` — a denied merge, a refused `--admin` — now fails the run, and a
-queued auto-merge fails too, because the graph merges directly. A green
+`RECHECKED` — a denied merge, a refused `--admin`, a review thread `merge`
+could not list or resolve, or one it would not resolve because somebody other
+than `coderabbitai` started it (#463) — now fails the run, and a queued
+auto-merge fails too, because the graph merges directly. A green
 `merge-shepherd` run means the PR landed at the SHA `recheck` judged, or was
 deliberately left open after an `UNSETTLED` one.
 
@@ -2207,8 +2209,8 @@ deliberately left open after an `UNSETTLED` one.
 absent.** A node that *waits* has one more outcome than a node that decides:
 the thing it waited for concluded well, it is stuck on something no waiting
 reaches, or it had not concluded when the timeout arrived.
-`merge-shepherd`'s `recheck` — the re-wait for the check rollup and the review
-after triage may have pushed a fix — is the shipped case, and it writes all
+`merge-shepherd`'s `recheck` — the re-wait for the check rollup and the
+approval line on the current head — is the shipped case, and it writes all
 three. The pattern is
 ``'^[*_`\s]*(RECHECKED|UNSETTLED)[*_`\s:]+[0-9a-fA-F]{7,40}\b'``; the stuck
 outcome is `LATCHED <sha> — <what>; unblock: <act>`, which appears in the
@@ -2217,12 +2219,12 @@ prompt and **not** in the pattern. Three rules, none of them new:
 - **Leaving a token out of the pattern is how a graph halts on purpose.** A PR
   only a person can unstick must not reach the human gate, so `LATCHED` is
   written by the prompt, matched by nothing, and fails the node — the same
-  shape as `triage`'s `BLOCKED`. The absent token is part of the grammar; a
-  reader who sees only the regex sees two thirds of it, which is why the prompt
-  names all three. It also bounds what the two-halves rule can deliver: a
-  pattern cannot *shape* a token it must reject, so `LATCHED`'s second half —
-  the `unblock:` act — is prompt-side only, and what holds it is a test
-  (`internal/graph/shipped_graphs_test.go`), not a regex.
+  shape the retired `triage` node's `BLOCKED` had. The absent token is part of
+  the grammar; a reader who sees only the regex sees two thirds of it, which is
+  why the prompt names all three. It also bounds what the two-halves rule can
+  deliver: a pattern cannot *shape* a token it must reject, so `LATCHED`'s
+  second half — the `unblock:` act — is prompt-side only, and what holds it is
+  a test (`internal/graph/shipped_graphs_test.go`), not a regex.
 - **Split the failing outcomes by the operator's next ACTION, not by
   severity.** This node used to call its halting verdict `BLOCKED` and define
   it as RED — "a judgment that something is wrong with the code". That filed
@@ -2256,24 +2258,38 @@ prompt and **not** in the pattern. Three rules, none of them new:
   existed, `merge` answered `WITHHELD` to those same unfinished reviews, which
   also passes, and three of the five hits that motivated the node ended exactly
   there. Only two of those three were slow: a re-review still `PENDING` on the
-  triage commit (PR #111, PR #137). The third (PR #134) was a *new*
-  `CHANGES_REQUESTED` against it — a latch, which `recheck` answers `LATCHED`,
-  halting before the gate rather than reaching it as an `UNSETTLED`. One
-  CodeRabbit `CHANGES_REQUESTED` is the exception and does not latch: the one
-  `triage` already answered in the same run by replying, without a push
-  (#382). Triage ends its report with `coderabbit-answered-through: <T>`, the
-  `submittedAt` of the newest bot review it answered, copied from gh. A bot
-  `CHANGES_REQUESTED` on head with `at` ≤ `<T>` is self-resolving. `recheck`
-  waits for a newer review: an `APPROVED` is green, a `CHANGES_REQUESTED` is
-  `LATCHED`, and a `COMMENTED` never settles it. If none arrives within the
-  budget, the answer is `UNSETTLED`. A `<T>` that matches no real bot review
-  counts as absent and latches (ADR 0021's 2026-10-13 update). Admitting
+  commit the since-retired `triage` node pushed (PR #111, PR #137). The third
+  (PR #134) was a *new* `CHANGES_REQUESTED` against it — a latch, which
+  `recheck` then answered `LATCHED`, halting before the gate rather than
+  reaching it as an `UNSETTLED`. Since #463 CodeRabbit is advisory: nothing
+  waits for its review, its status context is dropped from the rollup, and its
+  `CHANGES_REQUESTED` latches nothing. The `triage` node that answered its
+  comments, and could push a fix, is gone — no node pushes. What `recheck`
+  judges instead is an approval line: a PR comment line starting
+  `Reviewed-by:` and carrying a 7-40 character hex token followed by one
+  space and the word `approved`, where that token is a prefix of the head SHA.
+  `<sha> not approved`, `<sha> unapproved`, a SHA written after the word and
+  one naming an older SHA do not count, and the
+  comment's author is not checked, because every agent posts through one
+  GitHub account. A head with no such line is `LATCHED`, and the act is the
+  reviewer posting one. Review threads follow one rule: the engine never
+  resolves a human's conversation. The owner comments through the agents'
+  GitHub account, so any thread whose first comment is not `coderabbitai`'s
+  may be a person's word. `merge` resolves only `coderabbitai`'s unresolved
+  threads, naming each (path, url), and then merges; finding any other
+  unresolved thread, it resolves nothing and answers `WITHHELD`, listing
+  them (author, url). Admitting
   a state word makes the green-run-merged-nothing class *rarer* — the common
   case, where restarted checks conclude in minutes, now merges — but it does
   not remove it, and a graph that buys this exception owes its header that
   sentence. The exception is also narrower than it was: since 2026-08-11
   `UNSETTLED` may only be written over something that was still MOVING, so the
-  latched conditions that used to reach it now halt instead.
+  latched conditions that used to reach it now halt instead — with one
+  deliberate exception since #463. An unresolved review thread somebody other
+  than `coderabbitai` started is a latch by that axis, yet `recheck` answers
+  `UNSETTLED <sha>` over it and lists it (author, url): the maintainer chose to
+  show a person's open conversation at the gate rather than halt before it,
+  and `merge` withholds over `UNSETTLED` as it always has.
 
 Widening the separator class between a token and its payload is the one
 tolerance worth buying node by node, and the currency is what a false FAIL

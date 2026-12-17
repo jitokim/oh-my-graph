@@ -1,9 +1,11 @@
 package graph
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -149,7 +151,7 @@ func TestMergeVerdictRejectsThePromiseFamily(t *testing.T) {
 	// Nothing merged in any of these. Each puts a well-formed verdict on a
 	// line of its own, which is all a line anchor asks for.
 	promises := map[string]string{
-		"quotes the reply it will give later":             "CodeRabbit's re-review is mid-flight, so I will merge when it concludes.\nMy final reply will be:\n`MERGED 4f2a1c9 — ADR 0018`",
+		"quotes the reply it will give later":             "The checks are mid-flight, so I will merge when they conclude.\nMy final reply will be:\n`MERGED 4f2a1c9 — ADR 0018`",
 		"lists both verdicts as plan bullets":             "Plan:\n- `MERGED 4f2a1c9` — the squash merge has landed\n- `WITHHELD <reason>` — I did not merge\nI cannot pick one yet.",
 		"quotes the instruction as a code block":          "The instructions say the reply must be:\n\n    MERGED 4f2a1c9\n\nand I cannot produce that until the squash lands.",
 		"a to-do list with the SHA filled in later":       "Steps remaining: 1. gh pr merge --squash\nThen:\nMERGED 83edfad — I will fill in the real SHA.",
@@ -172,7 +174,7 @@ func TestMergeVerdictRejectsThePromiseFamily(t *testing.T) {
 	for name, reply := range map[string]string{
 		"MERGED with a short SHA": "MERGED 52a7373 — ADR 0015 lands.",
 		"MERGED with a full SHA":  "MERGED 83edfad11db1ba0281cab9b615c4acadded38512 — ADR 0018 shipped.",
-		"WITHHELD with a reason":  "WITHHELD CodeRabbit's re-review has not concluded.",
+		"WITHHELD with a reason":  "WITHHELD recheck left test pending on 4f2a1c9.",
 	} {
 		if !anchored.MatchString(reply) {
 			t.Errorf("merge's verdict pattern REJECTS a real verdict (%s): %s", name, reply)
@@ -189,7 +191,7 @@ func TestMergeVerdictRejectsThePromiseFamily(t *testing.T) {
 //   - RECHECKED and UNSETTLED pass, so the run reaches the gate either way and
 //     the operator decides over a stated verdict;
 //   - LATCHED is deliberately NOT in the pattern, so a PR that cannot land
-//     halts the run before the gate, the same way triage's BLOCKED does;
+//     halts the run before the gate, the same way ready-and-wait's does;
 //   - every branch carries the SHA, because a verdict about "the checks" that
 //     cannot name the commit they ran against is the exact ambiguity this node
 //     was added to remove.
@@ -212,28 +214,29 @@ func TestRecheckVerdictIsThreeValued(t *testing.T) {
 		}
 	}
 	if recheck == nil {
-		t.Fatal("merge-shepherd has no recheck node — the wait after triage is gone, and the gate is asking the human to perform it again")
+		t.Fatal("merge-shepherd has no recheck node — nothing judges the head before the gate, and the gate is asking the human to do it")
 	}
 	if gate == nil {
 		t.Fatal("merge-shepherd has no approve-merge gate")
 	}
 
-	// The chain is the fix: the re-wait sits BETWEEN triage and the gate, so
-	// the SHA the operator approves is one something waited on.
-	if len(recheck.DependsOn) != 1 || recheck.DependsOn[0] != "triage" {
-		t.Errorf("recheck depends on %v, want [triage] — it re-waits for the checks triage's push restarted", recheck.DependsOn)
+	// The chain is the fix: the judgment sits right before the gate, so the
+	// SHA the operator approves is one something judged. Since #463 nothing
+	// sits between ready-and-wait and recheck.
+	if len(recheck.DependsOn) != 1 || recheck.DependsOn[0] != "ready-and-wait" {
+		t.Errorf("recheck depends on %v, want [ready-and-wait] — triage is gone (#463) and recheck follows the first wait directly", recheck.DependsOn)
 	}
 	if len(gate.DependsOn) != 1 || gate.DependsOn[0] != "recheck" {
 		t.Errorf("approve-merge depends on %v, want [recheck] — a gate reached without the re-wait is the defect this node fixes", gate.DependsOn)
 	}
 
-	// The narrowest grant that can read check state and wait on it: `gh pr
-	// view` and `gh pr checks` have no mutating form, and nothing else is
-	// needed to read a rollup, a head SHA or a review's commit, or to block
-	// until the rollup finishes. No `sleep`: the CLI refuses it (#295).
-	wantTools := []string{"Bash(gh pr view *)", "Bash(gh pr checks *)"}
+	// The narrowest grant that can read check state, wait on it and count the
+	// unresolved review threads: `gh pr view` and `gh pr checks` have no
+	// mutating form, and `gh api graphql` is the one way to read
+	// reviewThreads (#463). No `sleep`: the CLI refuses it (#295).
+	wantTools := []string{"Bash(gh pr view *)", "Bash(gh pr checks *)", "Bash(gh api graphql *)"}
 	if !reflect.DeepEqual(recheck.AllowedTools, wantTools) {
-		t.Errorf("recheck's grant is %v, want %v — it only reads check state and waits on gh's own watch between reads", recheck.AllowedTools, wantTools)
+		t.Errorf("recheck's grant is %v, want %v — it reads check state and review threads and waits on gh's own watch between reads", recheck.AllowedTools, wantTools)
 	}
 
 	// The timeout has to outlast the wait budget the prompt hands the node
@@ -256,8 +259,8 @@ func TestRecheckVerdictIsThreeValued(t *testing.T) {
 	anchored := regexp.MustCompile(pattern)
 
 	for name, reply := range map[string]string{
-		"green, full SHA":  "RECHECKED c80872cfaa805d7e9ec3b3cba9ed4c8cf7f3950f — every rollup entry SUCCESS, coderabbitai APPROVED on that commit.",
-		"green, short SHA": "RECHECKED c80872c — nothing was pushed; TRIAGED 0, so the concluded checks are the head's.",
+		"green, full SHA":  "RECHECKED c80872cfaa805d7e9ec3b3cba9ed4c8cf7f3950f mergeable: CLEAN review_decision: APPROVED unresolved_threads: 2",
+		"green, short SHA": "RECHECKED c80872c — every rollup entry SUCCESS, an approval line names c80872c.",
 		"timed out":        "UNSETTLED c80872c — stress is still IN_PROGRESS after 20 minutes.",
 		// `gh` prints a lowercase oid, but a model retyping one may not, and a
 		// false FAIL over the case of a correct verdict buys nothing.
@@ -276,9 +279,8 @@ func TestRecheckVerdictIsThreeValued(t *testing.T) {
 		// HALT survives a perfectly written LATCHED — not that a malformed
 		// one happens to miss.
 		"latched on a red check":      "LATCHED c80872c — test concluded FAILURE on the final SHA; unblock: read the job log, fix and push.",
-		"latched on the bot's review": "LATCHED c80872c — coderabbitai CHANGES_REQUESTED on that commit; unblock: resolve the review threads, then post @coderabbitai review.",
-		"latched on a human's review": "LATCHED c80872c — reviewDecision CHANGES_REQUESTED; unblock: address the review and re-request it.",
-		"latched on a rate limit":     "LATCHED c80872c — coderabbitai says the review limit is reached, next review in 14 minutes; unblock: wait 14 minutes, then post @coderabbitai review.",
+		"latched on the approval":     "LATCHED c80872c — no approval line names c80872c (latest approves 4f7785b); unblock: the reviewer posts an approval line for c80872c.",
+		"latched on a human's review": "LATCHED c80872c — alice CHANGES_REQUESTED on 4f7785b; unblock: alice re-reviews with APPROVED, or a maintainer dismisses it.",
 		"latched on a conflict":       "LATCHED c80872c — mergeStateStatus DIRTY; unblock: rebase onto main and push.",
 		"latched on an approval":      "LATCHED c80872c — build_test is QUEUED and never moved; unblock: approve the workflow run in the Actions tab.",
 		"the retired halting token":   "BLOCKED c80872c — test concluded FAILURE on the final SHA.",
@@ -289,7 +291,7 @@ func TestRecheckVerdictIsThreeValued(t *testing.T) {
 		// separator class is `+` rather than `*` so it cannot be read as one.
 		"SHA fused to the token": "RECHECKEDc80872c",
 		// Position is the lock, exactly as at merge.
-		"a promise quoting itself": "test restarted when triage pushed, so I am waiting in the foreground.\nMy final reply will be:\nRECHECKED c80872c",
+		"a promise quoting itself": "test restarted when the head moved, so I am waiting in the foreground.\nMy final reply will be:\nRECHECKED c80872c",
 		"a plan listing both":      "Plan:\n- RECHECKED c80872c if the checks go green\n- UNSETTLED c80872c if they do not\nI cannot pick one yet.",
 	} {
 		if anchored.MatchString(reply) {
@@ -315,80 +317,378 @@ func shepherdPrompt(t *testing.T, id string) (Node, string) {
 	return Node{}, ""
 }
 
-// TestTriageReportsTheCodeRabbitReviewItAnswered pins triage's half of #382.
-// recheck can only tell a CodeRabbit CHANGES_REQUESTED triage already answered
-// by reply from one nobody answered if triage says which review it answered —
-// and only if that is a timestamp recheck can check against GitHub, which a
-// time off the model's own clock is not.
-func TestTriageReportsTheCodeRabbitReviewItAnswered(t *testing.T) {
-	triage, prompt := shepherdPrompt(t, "triage")
-
-	for needle, why := range map[string]string{
-		"coderabbit-answered-through: <T>":   "the line recheck's exception reads; without it every answered review latches",
-		"coderabbit-answered-through: none":  "the form for no CodeRabbit thread replied to, so a missing line is never the normal case",
-		"`TRIAGED 0`, then on the next line": "the zero-comment early stop must still write the line",
-		"COPIED verbatim":                    "T must come from gh, not be composed",
-		"from the `submittedAt` field":       "recheck matches T against each review's `at`, which is `submittedAt`",
-		"NEVER take <T> from your own clock": "a clock time matches no review, and one later than the bot's re-review would excuse it",
-		"from `now`":                         "`now` is a clock too",
-	} {
-		if !strings.Contains(prompt, needle) {
-			t.Errorf("triage's prompt never says %q — %s", needle, why)
+// TestMergeShepherdHasNoTriage pins the chain #463 left: no node pushes a
+// commit, so the node that actioned CodeRabbit's comments is gone, and with it
+// every reference to its artifact.
+func TestMergeShepherdHasNoTriage(t *testing.T) {
+	g, err := LoadFile(filepath.Join("..", "..", "graphs", "merge-shepherd.yaml"))
+	if err != nil {
+		t.Fatalf("load merge-shepherd: %v", err)
+	}
+	var ids []string
+	deps := map[string][]string{}
+	for _, n := range g.Graph.Nodes {
+		ids = append(ids, n.ID)
+		deps[n.ID] = n.DependsOn
+		if strings.Contains(n.Prompt, "artifacts.triage") {
+			t.Errorf("%s's prompt still reads triage's artifact", n.ID)
 		}
 	}
-
-	// The verdict line is untouched: the new line rides after the table.
-	re := regexp.MustCompile(triage.SuccessCheck.ResultMatches)
-	if !re.MatchString("TRIAGED 2\n| c1 | replied: out of scope |\ncoderabbit-answered-through: 2026-10-13T00:41:40Z") {
-		t.Errorf("triage's pattern %q rejects a verdict carrying the answered-through line", re)
+	if slices.Contains(ids, "triage") {
+		t.Error("merge-shepherd still has a triage node — #463 removed it: no node pushes, and CodeRabbit is advisory")
 	}
-	if re.MatchString("coderabbit-answered-through: none\nTRIAGED 0") {
-		t.Errorf("triage's pattern %q accepts the answered-through line ahead of the verdict", re)
+	wantIDs := []string{"verify", "ready-and-wait", "recheck", "approve-merge", "merge"}
+	if !reflect.DeepEqual(ids, wantIDs) {
+		t.Errorf("merge-shepherd's nodes are %v, want %v", ids, wantIDs)
+	}
+	for i := 1; i < len(wantIDs); i++ {
+		if got := deps[wantIDs[i]]; !reflect.DeepEqual(got, []string{wantIDs[i-1]}) {
+			t.Errorf("%s depends on %v, want [%s] — the chain is verify → ready-and-wait → recheck → approve-merge → merge", wantIDs[i], got, wantIDs[i-1])
+		}
 	}
 }
 
-// TestRecheckWaitsOutACodeRabbitReviewTriageAnswered pins recheck's half of
-// #382: a CodeRabbit CHANGES_REQUESTED triage answered by reply, with no push,
-// is SELF-RESOLVING — the bot re-reviews on its own — but only under a
-// three-part condition, only an APPROVED settles it green, and running out of
-// time is UNSETTLED, never RECHECKED. LATCHED itself stays a halt.
-func TestRecheckWaitsOutACodeRabbitReviewTriageAnswered(t *testing.T) {
-	recheck, prompt := shepherdPrompt(t, "recheck")
-
-	if !strings.Contains(recheck.Prompt, "{{ artifacts.triage | inline }}") {
-		t.Fatal("recheck no longer inlines triage's artifact — the answered-through line cannot reach it")
+// TestMergeShepherdNeverAsksCodeRabbit pins the other half of "advisory":
+// nothing waits for CodeRabbit, so nothing asks it for a review either.
+func TestMergeShepherdNeverAsksCodeRabbit(t *testing.T) {
+	g, err := LoadFile(filepath.Join("..", "..", "graphs", "merge-shepherd.yaml"))
+	if err != nil {
+		t.Fatalf("load merge-shepherd: %v", err)
 	}
+	for _, n := range g.Graph.Nodes {
+		if strings.Contains(n.Prompt, "@coderabbitai") {
+			t.Errorf("%s's prompt mentions `@coderabbitai` — no node posts `@coderabbitai review` since #463", n.ID)
+		}
+	}
+}
 
+// TestRecheckRequiresAnApprovalLineForTheHead pins condition (1) of #463: an
+// approval line naming the CURRENT head, matched inside the read rather than
+// by eye, and its absence a latch whose act is the reviewer's.
+func TestRecheckRequiresAnApprovalLineForTheHead(t *testing.T) {
+	recheck, prompt := shepherdPrompt(t, "recheck")
 	for needle, why := range map[string]string{
-		"(1) triage's report carries `coderabbit-answered-through: <T>`, not `none`":                 "condition 1: no answered-through line, no exception",
-		"(2) the CHANGES_REQUESTED review's `at` is <= <T>":                                          "condition 2: a review newer than triage's answer is a fresh request",
-		"(3) its `oid` equals `head`":                                                                "condition 3: a review on a replaced commit is not the one being re-reviewed",
-		"ALL THREE hold":                                                                             "the conditions are a conjunction",
-		"wait for a NEWER coderabbitai review on `head` — one whose `at` is later than <T>":          "the settle rule: only a review after triage's answer says anything new",
-		"APPROVED → the bot's condition is green":                                                    "the one settle that may lead to RECHECKED",
-		"CHANGES_REQUESTED → LATCHED":                                                                "the bot asked again after reading the replies",
-		"A newer COMMENTED review does NOT settle it":                                                "GitHub's COMMENTED does not clear a CHANGES_REQUESTED",
-		"NEVER let a COMMENTED resolve this case to green or RECHECKED":                              "otherwise the bot's latest-review rule would read a COMMENTED as green",
-		"answer UNSETTLED <head>":                                                                    "the timeout over a re-review still coming is the operator's call at the gate",
-		"never RECHECKED":                                                                            "an unanswered CHANGES_REQUESTED must not reach merge as green",
-		"`at` is later than <T>, or one with no answered-through line at all, stays LATCHED at once": "a request after triage's answer is the ordinary latch",
-		"EQUALS, character for character, the `at` of some coderabbitai review":                      "T is only trusted when it names a real review",
-		"is treated as ABSENT, and the review is LATCHED at once":                                    "a made-up T must not open the exception",
-		"no watch started past minute 13":                                                            "the exception waits inside the existing budget, not a new one",
+		`select(test("^Reviewed-by:") and test("\\b[0-9a-fA-F]{7,40} approved\\b"))`:                               "the approval line starts with Reviewed-by: and carries a hex token directly followed by the word approved",
+		`scan("\\b([0-9a-fA-F]{7,40}) approved\\b")[0]`:                                                            "the SHA judged is the 7-40 character hex token directly before approved",
+		"ascii_downcase as $t | $head | ascii_downcase | startswith($t)":                                           "the token must be a case-insensitive prefix of the head",
+		"some entry of `approvals` has `names_head` true":                                                          "GREEN requires an approval line naming the head",
+		"A line naming an OLDER SHA has `names_head` false and does NOT count":                                     "an approval of a replaced commit is not an approval of the head",
+		"no entry of `approvals` has `names_head` true → `unblock:` the reviewer posts an approval line for <sha>": "a missing approval is a latch, and its act is the reviewer's",
+		"The comment's AUTHOR is not checked":                                                                      "every agent posts through one account; the prompt must not imply otherwise",
+	} {
+		if !strings.Contains(recheck.Prompt, needle) && !strings.Contains(prompt, needle) {
+			t.Errorf("recheck's prompt never says %q — %s", needle, why)
+		}
+	}
+	if !strings.Contains(prompt, "unresolved_threads: <count>") {
+		t.Error("recheck's RECHECKED line does not report the unresolved review threads the gate is approving merge to resolve")
+	}
+	// The verdict grammar is what merge's engine verify reads; #463 left it
+	// exactly as it was.
+	const wantPattern = "^[*_`\\s]*(RECHECKED|UNSETTLED)[*_`\\s:]+[0-9a-fA-F]{7,40}\\b"
+	if got := recheck.SuccessCheck.ResultMatches; got != wantPattern {
+		t.Errorf("recheck's result_matches is %q, want %q unchanged", got, wantPattern)
+	}
+}
+
+// TestRecheckApprovalProjectionMatchesOnlyTheHead runs recheck's own jq
+// projection over a fixture, so the approval rule is pinned by what the
+// expression computes and not only by what the prompt says. gh evaluates
+// `--jq` with its built-in gojq; the system jq stands in here, and the
+// expression uses nothing the two disagree on.
+func TestRecheckApprovalProjectionMatchesOnlyTheHead(t *testing.T) {
+	jq, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skip("no jq on PATH")
+	}
+	m := recheckProjection(t)
+	const head = "813bbd0aa1b2c3d4e5f60718293a4b5c6d7e8f90"
+	fixture := `{"headRefOid":"` + head + `","reviewDecision":"CHANGES_REQUESTED","mergeStateStatus":"CLEAN",
+"statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"},{"context":"CodeRabbit","state":"PENDING"},{"name":"coderabbitai review","status":"IN_PROGRESS"}],
+"reviews":[],
+"comments":[
+ {"createdAt":"t1","body":"Reviewed-by: reviewer (Codex) — 4f7785b approved. ok"},
+ {"createdAt":"t2","body":"notes\r\nReviewed-by: reviewer (Codex) — final 813BBD0 approved (delta since 4f7785b)\r\n"},
+ {"createdAt":"t3","body":"Reviewed-by: reviewer — 813bbd0 changes requested"},
+ {"createdAt":"t4","body":"see Reviewed-by: reviewer — 813bbd0 approved"},
+ {"createdAt":"t5","body":null}]}`
+	cmd := exec.Command(jq, "-c", m)
+	cmd.Stdin = strings.NewReader(fixture)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("jq: %v", err)
+	}
+	var got struct {
+		Checks    []struct{ Name string }
+		Approvals []struct {
+			At        string
+			NamesHead bool `yaml:"names_head"`
+		}
+	}
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %s: %v", out, err)
+	}
+	if len(got.Checks) != 1 || got.Checks[0].Name != "test" {
+		t.Errorf("checks = %+v, want only `test` — CodeRabbit entries are ignored entirely", got.Checks)
+	}
+	want := map[string]bool{"t1": false, "t2": true}
+	if len(got.Approvals) != len(want) {
+		t.Fatalf("approvals = %+v, want lines t1 and t2 only (t3 does not approve, t4 does not START with Reviewed-by:)", got.Approvals)
+	}
+	for _, a := range got.Approvals {
+		if w, ok := want[a.At]; !ok || a.NamesHead != w {
+			t.Errorf("approval %s names_head = %v, want %v (only a prefix of the head counts, in any case)", a.At, a.NamesHead, w)
+		}
+	}
+}
+
+// recheckProjection returns the --jq expression of recheck's `gh pr view`
+// read, the first projection in its prompt.
+func recheckProjection(t *testing.T) string {
+	t.Helper()
+	recheck, _ := shepherdPrompt(t, "recheck")
+	m := regexp.MustCompile(`(?s)--jq '(.*?)'\n`).FindStringSubmatch(recheck.Prompt)
+	if m == nil {
+		t.Fatal("recheck's prompt has no --jq projection")
+	}
+	return m[1]
+}
+
+// TestRecheckApprovalLineNeedsTheSHAThenApproved runs recheck's projection
+// over one comment line at a time. A line counts only when a 7-40 character
+// hex token is IMMEDIATELY followed by one space and `approved`, and that
+// token — not some other hex on the line — prefixes the head. Before this, a
+// line that merely contained the word passed, so `30b7665 not approved, needs
+// fix` answered RECHECKED.
+func TestRecheckApprovalLineNeedsTheSHAThenApproved(t *testing.T) {
+	jq, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skip("no jq on PATH")
+	}
+	expr := recheckProjection(t)
+	const (
+		head813 = "813bbd0aa1b2c3d4e5f60718293a4b5c6d7e8f90"
+		head4f7 = "4f7785b0a1b2c3d4e5f60718293a4b5c6d7e8f90"
+		head30b = "30b7665fe2e16f0e87c4004b3ebc457a73364000"
+	)
+	for _, c := range []struct {
+		line, head string
+		want       bool
+	}{
+		{"Reviewed-by: reviewer (Codex) — final 813bbd0 approved (delta since 4f7785b: tests only)", head813, true},
+		{"Reviewed-by: reviewer (Codex) — 4f7785b approved. Symlink escape fixed and pinned.", head4f7, true},
+		{"Reviewed-by: reviewer (Codex) — 30b7665 not approved, needs fix", head30b, false},
+		{"Reviewed-by: reviewer (Codex) — 30b7665 unapproved", head30b, false},
+		{"Reviewed-by: reviewer (Codex) — approved, see 30b7665", head30b, false},
+		{"Reviewed-by: reviewer (Codex) — 4f7785b approved.", head813, false},
+		{"Reviewed-by: reviewer (Codex) — 4f7785b approved (delta since 813bbd0)", head813, false},
+	} {
+		t.Run(c.line, func(t *testing.T) {
+			body, _ := json.Marshal(c.line)
+			fixture := `{"headRefOid":"` + c.head + `","statusCheckRollup":[],"reviews":[],"comments":[{"createdAt":"t1","body":` + string(body) + `}]}`
+			cmd := exec.Command(jq, "-c", expr)
+			cmd.Stdin = strings.NewReader(fixture)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("jq: %v", err)
+			}
+			var got struct {
+				Approvals []struct {
+					NamesHead bool `json:"names_head"`
+				}
+			}
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("decode %s: %v", out, err)
+			}
+			counts := false
+			for _, a := range got.Approvals {
+				counts = counts || a.NamesHead
+			}
+			if counts != c.want {
+				t.Errorf("approves head %s = %v, want %v (approvals %s)", c.head[:7], counts, c.want, out)
+			}
+		})
+	}
+}
+
+// TestRecheckAndMergeMayQueryReviewThreads pins the grant #463 added at both
+// nodes: recheck reads the unresolved threads, merge resolves coderabbitai's.
+func TestRecheckAndMergeMayQueryReviewThreads(t *testing.T) {
+	for _, id := range []string{"recheck", "merge"} {
+		n, _ := shepherdPrompt(t, id)
+		if !slices.Contains(n.AllowedTools, "Bash(gh api graphql *)") {
+			t.Errorf("%s's grant %v lacks `Bash(gh api graphql *)` — review threads are only reachable through GraphQL", id, n.AllowedTools)
+		}
+	}
+}
+
+// TestMergeResolvesThreadsBeforeMerging pins condition (3) of #463: main
+// requires conversation resolution, so merge resolves the unresolved
+// coderabbitai threads BEFORE `gh pr merge`, names each one, and withholds if
+// it cannot.
+func TestMergeResolvesThreadsBeforeMerging(t *testing.T) {
+	merge, prompt := shepherdPrompt(t, "merge")
+	list := strings.Index(prompt, "reviewThreads(")
+	resolve := strings.Index(prompt, "resolveReviewThread")
+	mergeCmd := strings.Index(prompt, "gh pr merge {{ inputs.pr }} --squash")
+	if list < 0 || resolve < 0 || mergeCmd < 0 {
+		t.Fatalf("merge's prompt lacks a step: reviewThreads at %d, resolveReviewThread at %d, gh pr merge at %d", list, resolve, mergeCmd)
+	}
+	if list >= resolve || resolve >= mergeCmd {
+		t.Errorf("merge must list threads (%d), then resolve them (%d), then merge (%d)", list, resolve, mergeCmd)
+	}
+	for needle, why := range map[string]string{
+		"isResolved":  "the listing must say which threads are open",
+		"hasNextPage": "a PR with more than 100 threads must not merge with the rest unresolved",
+		"do NOT go on to step 2: answer WITHHELD naming the failure": "a failed listing or resolution must not merge",
+		"Name every thread you resolved, as path and url":            "the report names each resolved thread",
+	} {
+		if !strings.Contains(prompt, needle) {
+			t.Errorf("merge's prompt never says %q — %s", needle, why)
+		}
+	}
+	for _, cmd := range []string{
+		"gh api graphql -f query='mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }' -F id=PRRT_x",
+		"gh pr merge 123 --squash --delete-branch",
+	} {
+		if !grantAdmits(merge.AllowedTools, cmd) {
+			t.Errorf("merge's grant %v does not admit %q", merge.AllowedTools, cmd)
+		}
+	}
+}
+
+// threadProjection returns the --jq expression of node id's review-thread
+// listing — the projection that follows its `reviewThreads(` query.
+func threadProjection(t *testing.T, id string) string {
+	t.Helper()
+	n, _ := shepherdPrompt(t, id)
+	for _, m := range regexp.MustCompile(`(?s)--jq '(.*?)'\n`).FindAllStringSubmatch(n.Prompt, -1) {
+		if strings.Contains(m[1], "reviewThreads") {
+			return m[1]
+		}
+	}
+	t.Fatalf("%s's prompt has no --jq projection over reviewThreads", id)
+	return ""
+}
+
+// TestThreadProjectionSplitsCodeRabbitFromEveryoneElse runs the review-thread
+// projection recheck and merge share over one fixture page. The maintainer's
+// rule (#463): the engine never resolves a human's conversation, and since the
+// owner comments through the agents' GitHub account, any thread whose first
+// comment is not coderabbitai's may be one. So `coderabbit` must be true for
+// that author ONLY — a thread with no author or no comments is somebody's.
+func TestThreadProjectionSplitsCodeRabbitFromEveryoneElse(t *testing.T) {
+	jq, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skip("no jq on PATH")
+	}
+	recheckExpr, mergeExpr := threadProjection(t, "recheck"), threadProjection(t, "merge")
+	if strings.Join(strings.Fields(recheckExpr), " ") != strings.Join(strings.Fields(mergeExpr), " ") {
+		t.Errorf("recheck and merge project the threads differently — recheck must judge exactly what merge will act on:\nrecheck: %s\nmerge:   %s", recheckExpr, mergeExpr)
+	}
+	for _, id := range []string{"recheck", "merge"} {
+		_, prompt := shepherdPrompt(t, id)
+		for _, needle := range []string{
+			"reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }",
+			"comments(first: 1) { nodes { url author { login } } }",
+			"If `has_next_page` is true, run it again with `-F after=<end_cursor>` appended, until it is false.",
+		} {
+			if !strings.Contains(prompt, needle) {
+				t.Errorf("%s's thread listing lacks %q — both nodes read every page the same way", id, needle)
+			}
+		}
+	}
+	const page = `{"data":{"repository":{"pullRequest":{"reviewThreads":{
+ "pageInfo":{"hasNextPage":true,"endCursor":"Y3Vyc29y"},
+ "nodes":[
+  {"id":"PRRT_done","isResolved":true,"path":"a.go","comments":{"nodes":[{"url":"https://x/1","author":{"login":"jitokim"}}]}},
+  {"id":"PRRT_bot","isResolved":false,"path":"b.go","comments":{"nodes":[{"url":"https://x/2","author":{"login":"coderabbitai"}}]}},
+  {"id":"PRRT_owner","isResolved":false,"path":"c.go","comments":{"nodes":[{"url":"https://x/3","author":{"login":"jitokim"}}]}},
+  {"id":"PRRT_ghost","isResolved":false,"path":"d.go","comments":{"nodes":[{"url":"https://x/4","author":null}]}},
+  {"id":"PRRT_empty","isResolved":false,"path":"e.go","comments":{"nodes":[]}}]}}}}}`
+	cmd := exec.Command(jq, "-c", recheckExpr)
+	cmd.Stdin = strings.NewReader(page)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("jq: %v", err)
+	}
+	type thread struct {
+		ID         string  `json:"id"`
+		Path       string  `json:"path"`
+		URL        *string `json:"url"`
+		Author     *string `json:"author"`
+		CodeRabbit bool    `json:"coderabbit"`
+	}
+	var got struct {
+		HasNextPage bool     `json:"has_next_page"`
+		EndCursor   string   `json:"end_cursor"`
+		Unresolved  []thread `json:"unresolved"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %s: %v", out, err)
+	}
+	if !got.HasNextPage || got.EndCursor != "Y3Vyc29y" {
+		t.Errorf("page info = %v %q, want true %q — without it a second page goes unread", got.HasNextPage, got.EndCursor, "Y3Vyc29y")
+	}
+	want := map[string]bool{"PRRT_bot": true, "PRRT_owner": false, "PRRT_ghost": false, "PRRT_empty": false}
+	if len(got.Unresolved) != len(want) {
+		t.Fatalf("unresolved = %s, want the four unresolved threads only", out)
+	}
+	for _, th := range got.Unresolved {
+		if w, ok := want[th.ID]; !ok || th.CodeRabbit != w {
+			t.Errorf("%s coderabbit = %v, want %v", th.ID, th.CodeRabbit, w)
+		}
+		if th.ID == "PRRT_owner" && (th.Author == nil || *th.Author != "jitokim" || th.URL == nil || *th.URL != "https://x/3") {
+			t.Errorf("the owner's thread lost its author or url, which recheck and merge must list: %s", out)
+		}
+	}
+}
+
+// TestRecheckIsUnsettledOverAThreadCodeRabbitDidNotStart pins recheck's half
+// of the rule: an unresolved thread whose first comment is not coderabbitai's
+// makes the verdict UNSETTLED <sha> — the passing token, so the operator sees
+// it at the gate — listing each such thread with author and url.
+func TestRecheckIsUnsettledOverAThreadCodeRabbitDidNotStart(t *testing.T) {
+	recheck, prompt := shepherdPrompt(t, "recheck")
+	for needle, why := range map[string]string{
+		"If ANY such thread is unresolved, your verdict is UNSETTLED <sha> — not RECHECKED, however green the rest is":  "a person's open conversation must never reach a RECHECKED",
+		"list each such thread as author and url, and say the conversation must be resolved by a person before merging": "the operator must see whose conversation it is and where",
+		"every unresolved review thread has `coderabbit` true":                                                          "GREEN includes the thread rule",
+		"A thread whose `coderabbit` is true you only COUNT":                                                            "coderabbitai's threads are merge's to resolve, not recheck's to judge",
+		"Read the threads again on your LAST read before you answer RECHECKED":                                          "a thread opened during the wait counts",
+		"you must not resolve a thread or change anything here":                                                         "recheck only reads",
 	} {
 		if !strings.Contains(prompt, needle) {
 			t.Errorf("recheck's prompt never says %q — %s", needle, why)
 		}
 	}
-
-	// The halt shape is unchanged: LATCHED is still out of the pattern, the
-	// pattern itself is the one #382 was told not to touch.
-	const wantPattern = "^[*_`\\s]*(RECHECKED|UNSETTLED)[*_`\\s:]+[0-9a-fA-F]{7,40}\\b"
-	if got := recheck.SuccessCheck.ResultMatches; got != wantPattern {
-		t.Errorf("recheck's result_matches is %q, want %q unchanged", got, wantPattern)
+	// The example verdict the prompt gives for this case passes the gate's
+	// pattern, unchanged since #463, so the run reaches approve-merge.
+	reply := "UNSETTLED c80872cfaa805d7e9ec3b3cba9ed4c8cf7f3950f — 1 unresolved review thread not started by coderabbitai\njitokim https://github.com/o/r/pull/1#discussion_r1 — the conversation must be resolved by a person before merging"
+	if !regexp.MustCompile(recheck.SuccessCheck.ResultMatches).MatchString(reply) {
+		t.Errorf("recheck's pattern rejects the UNSETTLED it is told to write over a person's thread:\n%s", reply)
 	}
-	if strings.Contains(recheck.SuccessCheck.ResultMatches, "LATCHED") {
-		t.Error("recheck's result_matches admits LATCHED — a latch must halt before the gate")
+}
+
+// TestMergeResolvesOnlyCodeRabbitThreads pins merge's half: it resolves only
+// threads coderabbitai started, and one anyone else started stops it before it
+// resolves anything — WITHHELD, listing author and url, no merge.
+func TestMergeResolvesOnlyCodeRabbitThreads(t *testing.T) {
+	_, prompt := shepherdPrompt(t, "merge")
+	for needle, why := range map[string]string{
+		"this node resolves ONLY threads whose first comment's author is coderabbitai": "the engine never resolves a human's conversation",
+		"Read EVERY page before you resolve anything":                                  "a person's thread on page two must stop the merge before page one is resolved",
+		"If ANY unresolved thread has `coderabbit` false, resolve NOTHING and do NOT go on to step 2: answer WITHHELD naming those threads, one per line as author and url": "a person's thread withholds the merge and is listed",
+		"Otherwise every unresolved thread is coderabbitai's. Resolve each one":                                                                                             "only the all-coderabbitai case resolves",
+	} {
+		if !strings.Contains(prompt, needle) {
+			t.Errorf("merge's prompt never says %q — %s", needle, why)
+		}
+	}
+	withhold := strings.Index(prompt, "resolve NOTHING")
+	resolve := strings.Index(prompt, "resolveReviewThread")
+	if withhold < 0 || resolve < 0 || withhold > resolve {
+		t.Errorf("merge must withhold over a person's thread (%d) before it is told how to resolve one (%d)", withhold, resolve)
 	}
 }
 
@@ -398,8 +698,8 @@ func TestRecheckWaitsOutACodeRabbitReviewTriageAnswered(t *testing.T) {
 // `merge-shepherd` has two polling nodes, and a poll is only honest over a
 // condition a machine already at work will clear on its own. The other kind —
 // a review that requested changes, a run awaiting a maintainer's approval, a
-// required context with no reporter, a conflicting branch, a bot that will not
-// review again until it is asked — is cleared by a PERSON, and polling it
+// required context with no reporter, a conflicting branch — is cleared by a
+// PERSON, and polling it
 // spends the whole timeout to learn nothing and then reports it as slowness.
 // ADR 0021 is the rule; this is its enforcement.
 //
@@ -419,11 +719,11 @@ func TestRecheckWaitsOutACodeRabbitReviewTriageAnswered(t *testing.T) {
 //  4. Neither wait judges BY `reviewDecision`, which is why the review rules
 //     are written per reviewer. That field is PR-level, is never scoped to a
 //     SHA, and is not cleared by a `COMMENTED` review, so gating on it fails
-//     in both directions — measured, not reasoned: at `ready-and-wait` it
-//     flips the instant CodeRabbit submits the CHANGES_REQUESTED that is this
-//     graph's ordinary path into `triage` (4/4 sampled PRs opened that way),
-//     and at `recheck` it stays set over a superseded review whose named act
-//     has already been performed (PR #145, which merged correctly anyway).
+//     in both directions — measured, not reasoned: it flips the instant
+//     CodeRabbit submits a CHANGES_REQUESTED, which is advisory here (#463)
+//     and opened 4/4 sampled PRs, and it stays set over a superseded review
+//     whose named act has already been performed (PR #145, which merged
+//     correctly anyway).
 func TestBothWaitsSeparateLatchesFromTimeouts(t *testing.T) {
 	g, err := LoadFile(filepath.Join("..", "..", "graphs", "merge-shepherd.yaml"))
 	if err != nil {
@@ -450,10 +750,9 @@ func TestBothWaitsSeparateLatchesFromTimeouts(t *testing.T) {
 	required["NEVER one check by name"] = "judging an entry called `test` reports a red non-test check as green"
 	required["LATCHED"] = "the token that reports a latch as itself instead of as a timeout"
 	required["unblock:"] = "a halting verdict that does not name the act is the four-times cost"
-	required["@coderabbitai review"] = "the rate-limit latch's act: the clock opens the window, only a re-request opens the review"
-	required["OTHER than coderabbitai"] = "the review rules are per reviewer; a rule written over `review_decision` alone latches the bot's own CHANGES_REQUESTED, which is the ordinary path"
+	required["OTHER than coderabbitai"] = "the review rules are per reviewer; a rule written over `review_decision` alone latches the bot's advisory CHANGES_REQUESTED"
 	required["maintainer dismisses"] = "a person's CHANGES_REQUESTED is not cleared by a push, a COMMENTED or a re-request, so an act naming one is an act that cannot clear the latch"
-	required["newest `at` in `reviews`"] = "a rate-limit note older than the newest review is spent — the bot already reviewed past it — and `| last` picks it up forever otherwise"
+	required[`test("coderabbit"; "i") | not`] = "the rollup projection drops CodeRabbit's entries, so nothing waits for or judges them (#463)"
 
 	for id, node := range waits {
 		for needle, why := range required {
@@ -468,13 +767,11 @@ func TestBothWaitsSeparateLatchesFromTimeouts(t *testing.T) {
 		}
 	}
 
-	// The regression this graph paid for once: `ready-and-wait` must NOT
-	// treat the bot's own CHANGES_REQUESTED as a latch. It arrives at the
-	// same instant the READY condition is met, and `triage` — the node
-	// immediately downstream — is what actions it. A latch there halts the
-	// run before the graph's core automated step on every ordinary PR.
+	// `ready-and-wait` must NOT treat the bot's own CHANGES_REQUESTED as a
+	// latch: CodeRabbit is advisory (#463), and with only the generic review
+	// rule written down its ordinary first review would halt every run.
 	if !strings.Contains(waits["ready-and-wait"].Prompt, "coderabbitai's OWN CHANGES_REQUESTED is NOT a latch") {
-		t.Error("ready-and-wait does not say the bot's own CHANGES_REQUESTED is not a latch — with only the generic review rule written down, the normal path (bot reviews, triage actions it) halts before triage")
+		t.Error("ready-and-wait does not say the bot's own CHANGES_REQUESTED is not a latch — CodeRabbit is advisory, and its ordinary review would halt the run")
 	}
 
 	// The two failing tokens at ready-and-wait are two tokens on purpose: the
@@ -488,24 +785,22 @@ func TestBothWaitsSeparateLatchesFromTimeouts(t *testing.T) {
 	}
 	ready := regexp.MustCompile(readyPattern)
 	for name, reply := range map[string]string{
-		"latched, with the act named": "LATCHED coderabbitai's review limit is reached, next review in 14 minutes; unblock: wait 14 minutes, then post @coderabbitai review.",
+		"latched, with the act named": "LATCHED build_test is QUEUED and never moved; unblock: approve the workflow run in the Actions tab.",
 		"still in flight":             "NOT READY the `test` check is IN_PROGRESS on 2be7c58 after 15 minutes.",
 	} {
 		if ready.MatchString(reply) {
 			t.Errorf("ready-and-wait's pattern ACCEPTS a failing verdict (%s):\n%s", name, reply)
 		}
 	}
-	if !ready.MatchString("READY test SUCCESS, coderabbitai submitted a review 4 minutes ago.") {
+	if !ready.MatchString("READY test, lint and stress all SUCCESS on 2be7c58.") {
 		t.Error("ready-and-wait's pattern REJECTS its own passing verdict")
 	}
 	if !strings.Contains(waits["ready-and-wait"].Prompt, "NOT READY") {
 		t.Error("ready-and-wait names no token for the self-resolving timeout — with only LATCHED written down, a slow check gets reported as a latch or as nothing")
 	}
 
-	// merge's --admin licence is the far end of the same read. It may no
-	// longer rest on "CodeRabbit concluded", which was true of a construction
-	// with no human in it; it rests on recheck having named a mechanical
-	// merge state.
+	// merge's --admin licence is the far end of the same read. It rests on
+	// recheck having named a mechanical merge state, never on a bot's review.
 	var merge *Node
 	for i, n := range g.Graph.Nodes {
 		if n.ID == "merge" {
@@ -542,8 +837,8 @@ func TestBothWaitsSeparateLatchesFromTimeouts(t *testing.T) {
 // were `sleep 30` loops, and the CLI now refuses a foreground `sleep`, so each
 // wait silently degraded to a single read — a READY or UNSETTLED judged from
 // one snapshot. The wait is gh's own blocking `gh pr checks --watch`, which
-// covers status contexts such as CodeRabbit's as well as check runs, and the
-// latch classification still comes BEFORE it: a latch is answered at once.
+// covers status contexts as well as check runs, and the latch classification
+// still comes BEFORE it: a latch is answered at once.
 func TestBothWaitsBlockOnGhWatchNotSleep(t *testing.T) {
 	g, err := LoadFile(filepath.Join("..", "..", "graphs", "merge-shepherd.yaml"))
 	if err != nil {

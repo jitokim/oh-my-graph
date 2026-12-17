@@ -198,6 +198,30 @@ has no open issue behind it.
   in `<run-id>/failed/<node>.out` once the loop is exhausted — the copy meant
   for a human, whose path the run prints as it saves it
   (`✎ <node>  reply saved: …`).
+- **`merge-shepherd`'s approval line is a claim, not a signature.** `recheck`
+  merges only on a PR comment line that starts `Reviewed-by:` and carries a
+  7-40 character hex prefix of the head SHA followed by one space and the word
+  `approved`. It does not check who wrote the comment: every agent posts
+  through the same GitHub account, so the author field cannot tell the
+  reviewer from the implementer, and nothing in GitHub stops another agent on
+  that account from writing the line. A line naming an older SHA does not
+  count. One more thing follows from the graph's shape: after the gate,
+  `merge` resolves every open review thread whose first comment's author is
+  `coderabbitai` before it merges — names each one in its report, and answers
+  `WITHHELD` without merging if listing or resolving fails. A thread anyone
+  else started it never resolves: `recheck` answers `UNSETTLED` and `merge`
+  `WITHHELD` over it. So a `coderabbitai` thread you want answered first is a
+  reason to reject at the gate. CodeRabbit is not in any of this: it is
+  advisory, and the graph neither waits for it nor lets its
+  `CHANGES_REQUESTED` block a merge
+  ([#463](https://github.com/jitokim/oh-my-graph/issues/463)).
+- **`merge-shepherd`'s `Bash(gh api graphql *)` admits mutations too.**
+  `recheck` and `merge` hold it to read review threads, and `merge` to resolve
+  `coderabbitai`'s, but the same grant admits any GraphQL mutation — resolving
+  a person's thread, editing or closing the PR. The grant pattern matches a
+  command prefix and cannot be narrowed to queries, so only `recheck`'s prompt
+  tells it not to mutate, and only `merge`'s prompt limits it to resolving
+  `coderabbitai`'s threads.
 - **`budget_usd` is enforced per node, but not sub-call or across nodes.**
   A positive budget is passed to claude as `--max-budget-usd`, so claude aborts a
   node the moment its own spend crosses the budget (a real mid-run kill), and the
@@ -258,7 +282,7 @@ has no open issue behind it.
     is the pushed SHA. Its LAST node, `verify`, is `permission_mode: plan` with
     `git diff`/`log`/`show` and needs no network at all. So a graph can publish
     without finishing on a network node.
-  - **Several** — `merge-shepherd`, which runs `gh` in all five of its model
+  - **Several** — `merge-shepherd`, which runs `gh` in all four of its model
     nodes. Its FIRST node, `verify`, runs `gh pr view`, `gh pr diff` and
     `git fetch origin pull/<n>/head`, so a Codex run of it fails at node 1
     having done nothing. That is cheaper than a late failure, not worse — but

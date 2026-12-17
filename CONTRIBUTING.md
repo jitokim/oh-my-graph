@@ -124,18 +124,45 @@ maintainer in a hurry.
 - Every finding is applied or answered with a reason. Mechanical fixes may be
   applied by hand within the one-to-two-line threshold; anything more goes
   through `graphs/apply-flags.yaml`.
-- CodeRabbit reviews when it can, and its findings are triaged the same way. It
-  is **not** a gate: it skips drafts, skips PRs above its file limit, and
-  rate-limits — so treating it as the gate is how a repo ends up unable to merge
-  at all.
+- The independent review that approves a PR says so in **an approval line**,
+  posted as a PR comment, naming the commit it approved:
+
+  ```text
+  Reviewed-by: reviewer (Codex) — 4f7785b approved.
+  ```
+
+  The line starts with `Reviewed-by:` and carries 7 to 40 hex characters of
+  the head SHA followed by one space and the word `approved`; more text may
+  follow. `4f7785b not approved`, `4f7785b unapproved` and a SHA written after
+  the word are not approvals. It approves that commit and
+  no other: a push makes it stale, and the reviewer posts a new line for the
+  new head. `graphs/merge-shepherd.yaml` merges only on a line naming the
+  current head. It does not check who wrote the comment — every agent posts
+  through the same GitHub account, so the author field cannot tell the
+  reviewer from the implementer. The line is the reviewer's word that it looked
+  at that SHA.
+- `graphs/merge-shepherd.yaml` never resolves a person's conversation. The
+  maintainer comments through the same GitHub account the agents use, so any
+  review thread whose first comment is not `coderabbitai`'s may be a person's
+  word. Its `merge` resolves only `coderabbitai`'s unresolved threads, names
+  each (path, url), and then merges; an unresolved thread anyone else started
+  makes `recheck` answer `UNSETTLED` and `merge` answer `WITHHELD`, each
+  listing it (author, url), and nothing is resolved or merged until a person
+  resolves it.
+- CodeRabbit is **advisory** — not a merge condition. Its findings are read
+  and applied or answered like any others, but nothing waits for its review,
+  its status check is not judged, and its request for changes blocks nothing.
+  It skips drafts, skips PRs above its file limit, and rate-limits, so treating
+  it as a gate is how a repo ends up unable to merge at all.
 - An outside contribution is reviewed and approved by the maintainer, as
   [#170](https://github.com/jitokim/oh-my-graph/pull/170) was. That is the
   practice; it is simply no longer a rule that can deadlock the repository when
   the only available reviewer is the author.
 
 Graph lanes open PRs as **drafts**, except `graphs/dev-review-pr.yaml`, whose
-`publish:` binding opens a ready one — CodeRabbit skips drafts, so marking the
-PR ready is what invites it.
+`publish:` binding opens a ready one. `graphs/merge-shepherd.yaml` marks a
+draft ready itself before it waits for CI. CodeRabbit skips drafts, so that is
+also when it may review — advisory, as above.
 
 ### Attribution
 

@@ -834,41 +834,51 @@ oh-my-graph run graphs/self-dev.yaml \
 
 The shipping side of that loop is a graph too: `graphs/merge-shepherd.yaml`
 takes a PR number, verifies its head locally in a throwaway worktree, marks
-it ready, waits for CI and CodeRabbit, triages the review comments, waits out
-the checks its own fix restarted, pauses at a human approval gate, and merges
-— the operator's by-hand PR-shepherding loop, pinned in YAML. Bot-authored
-PRs (Dependabot) are out of scope: CodeRabbit skips bot authors and declines
-an `@coderabbitai review` comment, so `ready-and-wait` can never settle and
-`resume --retry-failed` halts at the same node again. A bot PR lands by hand
-instead, after an independent review approval and once `gh pr checks <pr>` is
-all green, with `gh pr merge <pr> --squash --delete-branch` (#459). That second wait
+it ready, waits for CI, rechecks the head, pauses at a human approval gate,
+resolves the review threads and merges — the operator's by-hand
+PR-shepherding loop, pinned in YAML. A PR merges on its current head SHA when
+three things hold: a PR comment carries an approval line (`Reviewed-by:`,
+then a 7-40 character hex prefix of the head SHA followed by one space and
+the word `approved` — the format is in [CONTRIBUTING](../CONTRIBUTING.md));
+every check-rollup entry concluded SUCCESS, SKIPPED or NEUTRAL; and every
+review thread is resolved. `merge` resolves, after the gate, only the
+unresolved threads whose first comment's author is `coderabbitai`, naming
+each (path, url) in its report. The engine never resolves a human's
+conversation: the owner comments through the same GitHub account, so an
+unresolved thread anyone else started makes `recheck` answer `UNSETTLED` and
+`merge` answer `WITHHELD` without resolving anything, each listing it
+(author, url). If listing or resolving a thread fails, `merge` answers
+`WITHHELD` and does not merge. The
+approval line's author is not checked, because every agent posts through one
+GitHub account. CodeRabbit is advisory: the graph never waits for it, never
+asks it for a review, ignores its check-rollup entry, and its
+`CHANGES_REQUESTED` latches nothing. No node pushes a commit (#463).
+Bot-authored PRs (Dependabot) are out of scope: a bot PR carries no changelog
+fragment, so the `changelog` CI job is red and `ready-and-wait` answers
+`LATCHED`. A bot PR lands by hand instead, after an independent review
+approval and once `gh pr checks <pr>` is all green, with
+`gh pr merge <pr> --squash --delete-branch` (#459). The second wait
 (`recheck`) is why the gate is a decision rather than a chore: it judges the
-FINAL SHA and says which one, reading every reviewer's own review rather than
-one bot's — a human's `CHANGES_REQUESTED` counts, and does not clear on a push
-— so nobody is asked to re-derive CI or review status by hand. The throwaway
-worktrees `verify` and `triage` test in are never built from git's shared
-`FETCH_HEAD`, which a concurrent fetch can repoint: each node fetches the PR
-head into the named ref `refs/omg-shepherd/pr-<N>/<sha>` and adds the worktree
-detached at that SHA, so shepherds on different PRs can run in one repo. Two
-runs on the same PR at once are not supported: the worktree directory is per
-PR, so step 0 of one removes the other's worktree and the engine check's EXIT
-trap deletes the ref they share. An engine-run
-`success_check.verify` on each then fails unless the worktree's HEAD is the
-PR's `headRefOid`, and removes the worktree and that run's ref whatever the
-check's result. That check runs only after a passing verdict, so on `FAIL` or
-`BLOCKED` the node removes its own worktree and ref before it answers. A ref a
-killed run left behind is listed by
+FINAL SHA and says which one, finds the approval line for that SHA, and reads
+every reviewer's own review — a human's `CHANGES_REQUESTED` counts, and does
+not clear on a push — so nobody is asked to re-derive CI or review status by
+hand. The throwaway worktree `verify` tests in is never built from git's
+shared `FETCH_HEAD`, which a concurrent fetch can repoint: the node fetches
+the PR head into the named ref `refs/omg-shepherd/pr-<N>/<sha>` and adds the
+worktree detached at that SHA, so shepherds on different PRs can run in one
+repo. Two runs on the same PR at once are not supported: the worktree
+directory is per PR, so step 0 of one removes the other's worktree and the
+engine check's EXIT trap deletes the ref they share. An engine-run
+`success_check.verify` then fails unless the worktree's HEAD is the PR's
+`headRefOid`, and removes the worktree and that run's ref whatever the
+check's result. That check runs only after a passing verdict, so on `FAIL`
+the node removes its own worktree and ref before it answers. A ref a killed
+run left behind is listed by
 `git for-each-ref refs/omg-shepherd` and removed with `git update-ref -d <ref>`
 (#360). Neither wait polls a condition a clock cannot clear: a review
 that requested changes, a run awaiting approval, a conflicting branch and a
-rate-limited bot are reported as `LATCHED <what>; unblock: <act>`, which fails
-the node at once instead of spending the timeout (ADR 0021). The one
-exception is a CodeRabbit `CHANGES_REQUESTED` that `triage` already answered by
-replying, without a push. Triage reports it as
-`coderabbit-answered-through: <T>`, and `recheck` waits for the bot to
-re-review instead of latching. A newer `APPROVED` is green, and a newer
-`CHANGES_REQUESTED` is `LATCHED`. If neither arrives in time, the answer is
-`UNSETTLED` (#382).
+head with no approval line are reported as `LATCHED <what>; unblock: <act>`,
+which fails the node at once instead of spending the timeout (ADR 0021).
 Its merge verdict is deliberately two-valued, `MERGED <sha>` or
 `WITHHELD <reason>`, because declining to merge past an unfinished review is
 the graph working. But the node does not take its own word for which: it
