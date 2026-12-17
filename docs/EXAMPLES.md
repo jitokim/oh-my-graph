@@ -840,9 +840,15 @@ PR-shepherding loop, pinned in YAML. A PR merges on its current head SHA when
 three things hold: a PR comment carries an approval line (`Reviewed-by:`,
 then a 7-40 character hex prefix of the head SHA followed by one space and
 the word `approved` — the format is in [CONTRIBUTING](../CONTRIBUTING.md));
-every check-rollup entry concluded SUCCESS, SKIPPED or NEUTRAL; and `merge` has resolved every open
-review thread after the gate, naming each one in its report. If listing or
-resolving a thread fails, it answers `WITHHELD` and does not merge. The
+every check-rollup entry concluded SUCCESS, SKIPPED or NEUTRAL; and every
+review thread is resolved. `merge` resolves, after the gate, only the
+unresolved threads whose first comment's author is `coderabbitai`, naming
+each (path, url) in its report. The engine never resolves a human's
+conversation: the owner comments through the same GitHub account, so an
+unresolved thread anyone else started makes `recheck` answer `UNSETTLED` and
+`merge` answer `WITHHELD` without resolving anything, each listing it
+(author, url). If listing or resolving a thread fails, `merge` answers
+`WITHHELD` and does not merge. The
 approval line's author is not checked, because every agent posts through one
 GitHub account. CodeRabbit is advisory: the graph never waits for it, never
 asks it for a review, ignores its check-rollup entry, and its

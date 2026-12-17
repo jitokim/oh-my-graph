@@ -14,22 +14,28 @@
 #      characters followed by one space and the word `approved`, where THAT
 #      token is a case-insensitive prefix of the head SHA —
 #      `Reviewed-by: reviewer (Codex) — 4f7785b approved.` Text may follow
-#      `approved`. `4f7785b not approved`, `4f7785b unapproved` and a SHA written
-#      after the word do not count, and neither does a line naming an OLDER SHA:
-#      it approved a commit nobody is merging. Say plainly what this does NOT check: the comment's AUTHOR.
-#      Every agent posts through the same GitHub account, so the author field
-#      cannot tell the reviewer from the implementer, and the graph does not
-#      pretend it can. The line is the reviewer's word that it looked at this
-#      SHA, and nothing in GitHub stops another agent on that account from
-#      writing it;
+#      `approved`. `4f7785b not approved`, `4f7785b unapproved` and a SHA
+#      written after the word do not count, and neither does a line naming an
+#      OLDER SHA: it approved a commit nobody is merging. Say plainly what this
+#      does NOT check: the comment's AUTHOR. Every agent posts through the same
+#      GitHub account, so the author field cannot tell the reviewer from the
+#      implementer, and the graph does not pretend it can. The line is the
+#      reviewer's word that it looked at this SHA, and nothing in GitHub stops
+#      another agent on that account from writing it;
 #   2. CI is green on that head: every check-rollup entry concluded SUCCESS,
 #      SKIPPED or NEUTRAL. An entry whose name or context contains "CodeRabbit"
 #      (any case) is ignored entirely — nothing waits for it, nothing judges it;
 #   3. every review conversation is resolved, because main requires
-#      conversation resolution. `merge` does that itself, AFTER the gate:
-#      it lists every unresolved review thread, resolves each one, names each in
-#      its report, and only then runs `gh pr merge`. If listing or resolving
-#      fails, it does not merge.
+#      conversation resolution. The engine never resolves a human's
+#      conversation: the owner comments through the same GitHub account as the
+#      agents, so any thread not started by the bot may be a person's word.
+#      `merge`, AFTER the gate, resolves ONLY the unresolved review threads
+#      whose first comment's author is `coderabbitai`, names each (path, url)
+#      in its report, and only then runs `gh pr merge`. If it finds any other
+#      unresolved thread, it resolves nothing, does not merge, and answers
+#      WITHHELD listing those threads (author, url); recheck answers UNSETTLED
+#      over the same thread before the gate. If listing or resolving fails,
+#      it does not merge.
 # No reviewer other than coderabbitai may hold an OPEN request for changes
 # either: a person's does not clear on a push, only that reviewer approving or a
 # maintainer dismissing it does. GitHub's own `reviewDecision` is PR-LEVEL and
@@ -134,9 +140,9 @@
 # state on GitHub. Four rules, and nothing else:
 #   1. recheck said RECHECKED <40-hex sha> → PASS only if the PR is MERGED at
 #      exactly that head. OPEN (a denied merge, or a review thread merge could
-#      not resolve), OPEN with auto-merge queued (this graph merges directly,
-#      never queues), MERGED at another head (a push landed after recheck) and
-#      CLOSED all FAIL.
+#      not or would not resolve), OPEN with auto-merge queued (this graph merges
+#      directly, never queues), MERGED at another head (a push landed after
+#      recheck) and CLOSED all FAIL.
 #   2. RECHECKED with a sha that is not exactly 40 hex characters → FAIL.
 #   3. recheck did not say RECHECKED (UNSETTLED) → PASS only if the PR is still
 #      OPEN with no auto-merge queued: that is the deliberate WITHHELD. MERGED
@@ -147,21 +153,23 @@
 # Rule 1 is stricter than "WITHHELD passes" in one more place, and it is meant
 # to be: a WITHHELD after a RECHECKED recheck — a refused `--admin`, a thread
 # that would not resolve, a merge blocked by something recheck did not see —
-# FAILS too. The run halts and the operator acts; `oh-my-graph resume <run-id>
-# --retry-failed` re-runs merge, and its prompt's step 0 is what makes that
-# re-run safe (it sees a merge that already landed and reports it instead of
-# merging twice). So a green run means what it reads as: the PR is MERGED at
-# the head recheck judged, or recheck came back UNSETTLED and the PR is still
-# open, untouched. WITHHELD is a FALLBACK, not the routine answer to pending
-# checks: recheck is what waits for those, and merge reaches a passing WITHHELD
-# only when recheck came back UNSETTLED and the operator approved the gate
-# anyway. Say the trade plainly: that case ends GREEN having merged nothing —
-# UNSETTLED passes and merge answers WITHHELD. This node does not turn that
-# terminal state red; it makes it VISIBLE, since recheck names the SHA and the
-# pending entry before the gate instead of merge discovering it after. What
-# must never pass is the third thing a model writes: a promise to merge later.
-# That reply once ended a real run of this graph green with nothing merged, and
-# the only reason the operator noticed was that `git pull` did not move.
+# FAILS too, and so does one over a thread somebody other than coderabbitai
+# opened after recheck read them. The run halts and the operator acts;
+# `oh-my-graph resume <run-id> --retry-failed` re-runs merge, and its prompt's
+# step 0 is what makes that re-run safe (it sees a merge that already landed and
+# reports it instead of merging twice). So a green run means what it reads as:
+# the PR is MERGED at the head recheck judged, or recheck came back UNSETTLED
+# and the PR is still open, untouched. WITHHELD is a FALLBACK, not the routine
+# answer to pending checks: recheck is what waits for those, and merge reaches a
+# passing WITHHELD only when recheck came back UNSETTLED and the operator
+# approved the gate anyway. Say the trade plainly: that case ends GREEN having
+# merged nothing — UNSETTLED passes and merge answers WITHHELD. This node does
+# not turn that terminal state red; it makes it VISIBLE, since recheck names the
+# SHA and the pending entry before the gate instead of merge discovering it
+# after. What must never pass is the third thing a model writes: a promise to
+# merge later. That reply once ended a real run of this graph green with nothing
+# merged, and the only reason the operator noticed was that `git pull` did not
+# move.
 #
 # The mirror failure has happened too, and it is fixed on the OTHER side. Run
 # 20260807-144514 merged PR #135 for real, opened its reply with one line of
@@ -178,7 +186,8 @@
 #
 # The run pauses at the approve-merge gate (exit 2). Read recheck's verdict —
 # which names the SHA it judged, the approval line it found and the number of
-# unresolved review threads merge will resolve — then resume:
+# unresolved coderabbitai threads merge will resolve, or, under UNSETTLED, the
+# threads somebody else started that a person must resolve — then resume:
 #   oh-my-graph resume <run-id> --approve approve-merge
 #
 # Run (against a clean tree):
@@ -442,15 +451,16 @@ nodes:
   #
   # The approval line is matched mechanically, inside the read: the jq
   # projection keeps every comment line that starts with `Reviewed-by:` and
-  # carries a 7-40 character hex token IMMEDIATELY followed by one space and
-  # the word `approved`, and computes `names_head` — whether such a token is a
+  # carries a 7-40 character hex token IMMEDIATELY followed by one space and the
+  # word `approved`, and computes `names_head` — whether such a token is a
   # case-insensitive prefix of the head SHA. Only the token directly before
-  # `approved` counts, so `30b7665 not approved` is no approval and a SHA
-  # quoted later on the line (`delta since 4f7785b`) is not the one judged. The node judges that boolean rather than comparing hex by eye. What
-  # the line proves is limited, and the prompt says so: the comment AUTHOR is
-  # not checked, because every agent posts through the same GitHub account, so
-  # the line is the reviewer's word and not GitHub's. A missing line for the
-  # head is a LATCH, not a wait: the reviewer posts it, the clock does not.
+  # `approved` counts, so `30b7665 not approved` is no approval and a SHA quoted
+  # later on the line (`delta since 4f7785b`) is not the one judged. The node
+  # judges that boolean rather than comparing hex by eye. What the line proves
+  # is limited, and the prompt says so: the comment AUTHOR is not checked,
+  # because every agent posts through the same GitHub account, so the line is
+  # the reviewer's word and not GitHub's. A missing line for the head is a
+  # LATCH, not a wait: the reviewer posts it, the clock does not.
   #
   # Three verdicts, and the third is the reason this is not two. The checks
   # may still be pending when the timeout runs out, and that outcome is
@@ -479,10 +489,17 @@ nodes:
   # discards the same paid pipeline in both cases. ADR 0021 is the rule this
   # instantiates.
   #
-  # Unresolved review threads are REPORTED here, not judged: main requires
-  # conversation resolution, and `merge` resolves them after the gate. The
+  # Unresolved review threads are read here, paginated as merge reads them.
+  # main requires conversation resolution, and `merge` resolves after the
+  # gate ONLY the threads whose first comment's author is coderabbitai — their
   # count is on recheck's first line so the operator sees, before approving,
-  # how many conversations the merge will close on their behalf.
+  # how many conversations the merge will close on their behalf. Any other
+  # unresolved thread may be a person's word: the owner comments through the
+  # same GitHub account as the agents, so the author field cannot rule that
+  # out, and the engine never resolves a person's conversation. recheck
+  # answers UNSETTLED over one and lists it (author, url). That is a passing
+  # token on purpose, not LATCHED: the operator sees the thread at the gate,
+  # and merge answers UNSETTLED with WITHHELD, as it always has.
   - id: recheck
     type: claude-run
     depends_on: [ready-and-wait]
@@ -530,16 +547,16 @@ nodes:
 
       `approvals` holds every comment line that starts with `Reviewed-by:` and
       carries a 7-40 character hex token IMMEDIATELY followed by one space and
-      the word `approved` — `Reviewed-by: reviewer (Codex) — 4f7785b
-      approved.` is the shape, and text may follow `approved`. A line saying
-      `4f7785b not approved` or `4f7785b unapproved`, or naming the SHA only
-      after the word, is not an approval line at all. `names_head` is true
-      when the token directly before `approved` is a case-insensitive prefix
-      of `head`, computed by the read itself, so judge that field rather than
-      comparing hex by eye. A line naming an OLDER SHA has `names_head` false and does NOT
-      count: it approved a commit nobody is merging. The comment's AUTHOR is
-      not checked, and cannot be: every agent posts through the same GitHub
-      account, so the author field cannot tell the reviewer from anyone else.
+      the word `approved` — `Reviewed-by: reviewer (Codex) — 4f7785b approved.`
+      is the shape, and text may follow `approved`. A line saying `4f7785b not
+      approved` or `4f7785b unapproved`, or naming the SHA only after the word,
+      is not an approval line at all. `names_head` is true when the token
+      directly before `approved` is a case-insensitive prefix of `head`,
+      computed by the read itself, so judge that field rather than comparing hex
+      by eye. A line naming an OLDER SHA has `names_head` false and does NOT
+      count: it approved a commit nobody is merging. The comment's AUTHOR is not
+      checked, and cannot be: every agent posts through the same GitHub account,
+      so the author field cannot tell the reviewer from anyone else.
 
       `reviews` covers EVERY reviewer. `review_decision` is GitHub's rollup of
       that same list, and you REPORT it rather than judge by it, because it
@@ -553,18 +570,39 @@ nodes:
       check is unhappy), HAS_HOOKS, DIRTY (conflicts with base), DRAFT, or
       UNKNOWN while GitHub is still computing it.
 
-      Then count the unresolved review threads, so the operator sees them at
+      Then read the unresolved review threads, so the operator sees them at
       the gate. One command, as written:
         gh api graphql \
-          -f query='query($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100) { totalCount nodes { isResolved } } } } }' \
-          -F owner='{owner}' -F repo='{repo}' -F pr={{ inputs.pr }}
-      Count the nodes whose `isResolved` is false. If `totalCount` is above
-      100, say the count covers the first 100. You only REPORT this number:
-      unresolved threads never fail this node, because `merge` resolves them
-      after the gate. If the command fails, report the count as `unknown` and
-      carry on — that does not fail this node either. This node only READS:
-      your grant admits any `gh api graphql`, mutations included, and you
-      must not resolve a thread or change anything here.
+          -f query='query($owner: String!, $repo: String!, $pr: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved path comments(first: 1) { nodes { url author { login } } } } } } } }' \
+          -F owner='{owner}' -F repo='{repo}' -F pr={{ inputs.pr }} \
+          --jq '.data.repository.pullRequest.reviewThreads
+                | {has_next_page: .pageInfo.hasNextPage, end_cursor: .pageInfo.endCursor,
+                   unresolved: [.nodes[] | select(.isResolved | not)
+                                | (.comments.nodes[0] // {}) as $first
+                                | {id, path, url: $first.url, author: $first.author.login,
+                                   coderabbit: ($first.author.login == "coderabbitai")}]}'
+      If `has_next_page` is true, run it again with `-F after=<end_cursor>`
+      appended, until it is false. `unresolved`, across every page, is every
+      unresolved thread with the `author` and `url` of its first comment;
+      `coderabbit` is true when that author is `coderabbitai`.
+        - A thread whose `coderabbit` is true you only COUNT: `merge` resolves
+          those after the gate, and they never fail this node.
+        - A thread whose `coderabbit` is false was started by somebody else.
+          The owner comments through the same GitHub account the agents use,
+          so it may be a person's word, and the engine never resolves a
+          person's conversation. If ANY such thread is unresolved, your
+          verdict is UNSETTLED <sha> — not RECHECKED, however green the rest
+          is — unless a latch below answers LATCHED first. It is not a wait:
+          answer at once. After the first line, list each such thread as
+          author and url, and say the conversation must be resolved by a
+          person before merging.
+      Read the threads again on your LAST read before you answer RECHECKED: a
+      thread opened while you waited counts.
+      If the command fails, report the count as `unknown` and carry on — that
+      does not fail this node, and `merge` lists the threads again itself and
+      withholds over any it may not resolve. This node only READS: your grant
+      admits any `gh api graphql`, mutations included, and you must not
+      resolve a thread or change anything here.
 
       A rollup entry is either a check run (it has `status` and `conclusion`)
       or a status context (it has `state`). Classify EVERY entry of `checks`:
@@ -581,13 +619,14 @@ nodes:
       where an earlier draft of this node looked only at `test`, and a red one
       of the other two would have been reported green.
 
-      GREEN means ALL THREE of these hold on `head`:
+      GREEN means ALL FOUR of these hold on `head`:
         - `checks` is not empty and every entry of it is finished and good,
         - some entry of `approvals` has `names_head` true — an approval line
-          naming the head SHA, and
+          naming the head SHA,
         - no reviewer OTHER than coderabbitai holds an OPEN request for changes
           — for each such person, their latest CHANGES_REQUESTED is followed by
-          an APPROVED from that SAME person.
+          an APPROVED from that SAME person, and
+        - every unresolved review thread has `coderabbit` true.
       A person's request for changes is not SHA-scoped: it stands on whatever
       commit it was left against until that person approves or a
       maintainer dismisses it, so a push does not settle it.
@@ -690,18 +729,18 @@ nodes:
       token as the very FIRST characters, with no markdown emphasis
       (`**RECHECKED**` is WRONG), no heading, no backticks, no preamble —
       followed immediately by the 40-character head SHA you judged:
-        - RECHECKED <sha> — GREEN on <sha>: every rollup entry finished good,
-          an approval line names that commit, and nobody but CodeRabbit has an
-          open request for changes. Put `mergeable: <merge_state>`,
-          `review_decision: <review_decision>` and
-          `unresolved_threads: <count>` on that same first line after the
-          SHA — merge reads the first two, and together they are the only
-          thing that licenses `--admin` there; the third tells the operator
-          how many conversations merge will resolve. Report `review_decision`
-          as GitHub gave it, including a CHANGES_REQUESTED that only
-          CodeRabbit holds: merge is entitled to see the field you overrode
-          and why the first line says green anyway. After the first line,
-          quote the approval line you matched.
+        - RECHECKED <sha> — GREEN on <sha>: every rollup entry finished good, an
+          approval line names that commit, nobody but CodeRabbit has an open
+          request for changes, and every unresolved thread is coderabbitai's.
+          Put `mergeable: <merge_state>`, `review_decision: <review_decision>`
+          and `unresolved_threads: <count>` on that same first line after the
+          SHA — merge reads the first two, and together they are the only thing
+          that licenses `--admin` there; the third tells the operator how many
+          coderabbitai conversations merge will resolve. Report
+          `review_decision` as GitHub gave it, including a CHANGES_REQUESTED
+          that only CodeRabbit holds: merge is entitled to see the field you
+          overrode and why the first line says green anyway. After the first
+          line, quote the approval line you matched.
         - LATCHED <sha> — a condition on <sha> that the clock will not clear.
           Name what is stuck, then `unblock:` and the act, on that first line:
           `LATCHED c80872c — no approval line names c80872c (latest approves
@@ -710,12 +749,19 @@ nodes:
           offering the operator a gate over a PR that cannot land.
         - UNSETTLED <sha> — the time ran out while a SELF-RESOLVING condition
           was still moving on <sha>; name which entry and its current status.
+          OR an unresolved review thread not started by coderabbitai is open:
+          `UNSETTLED c80872c — 1 unresolved review thread not started by
+          coderabbitai`, then each such thread as author and url, and that
+          the conversation must be resolved by a person before merging.
       LATCHED and UNSETTLED are the same fact — "this did not conclude" — split
       by the only question the operator actually has to answer: do I do
       something, or do I wait? That answer must be the FIRST WORD of your
       reply, not a sentence inside it. An UNSETTLED written over a latch is
       worse than useless: it costs twenty minutes, passes, and hands the
-      operator a gate over a PR nothing will ever unstick.
+      operator a gate over a PR nothing will ever unstick. The one exception
+      is the thread rule above: a conversation somebody other than
+      coderabbitai started is answered UNSETTLED, at once, so the operator
+      sees it at the gate and merge withholds over it.
       "Still polling" is not a fourth verdict, and neither is a plan to keep
       going: this node's turn ends the moment you reply, so a wait you promise
       to continue is a wait nobody runs. UNSETTLED asserts that the waiting is
@@ -734,7 +780,7 @@ nodes:
     # inside it, so the projection needs no second grant). `gh pr checks` is
     # the wait, and it has no mutating form either. It replaced `sleep`, which
     # the CLI refuses in the foreground, so the grant for it is gone (#295).
-    # `gh api graphql` counts the unresolved review threads, and it is the one
+    # `gh api graphql` reads the unresolved review threads, and it is the one
     # entry here that is NOT read-only: the same prefix admits a mutation, so
     # what keeps this node from resolving a thread is its prompt, not its
     # grant. A prefix narrow enough to admit only the query would have to
@@ -792,22 +838,26 @@ nodes:
   # CI, the approval line and review status on the head are no longer yours to
   # confirm — that is what recheck is, and its verdict names the SHA it judged,
   # GitHub's `reviewDecision` as it found it, the mergeability state and the
-  # number of unresolved review threads. Approving here also approves merge
-  # resolving every one of those threads on your behalf: main requires
-  # conversation resolution, and merge closes them before it merges, naming
-  # each in its report. If a thread holds something you want answered first,
-  # reject. One thing recheck does NOT cover, because no node can: a required
-  # approving review nobody has given. `review_decision: REVIEW_REQUIRED` on
-  # recheck's line means that — the merge below will refuse `--admin` over it,
-  # and whether to wait for that approval is yours.
+  # number of unresolved coderabbitai threads. Approving here also approves
+  # merge resolving those threads on your behalf: main requires conversation
+  # resolution, and merge closes them before it merges, naming each in its
+  # report. It never resolves a thread anyone else started — recheck answers
+  # UNSETTLED over one and lists it, and merge withholds — so resolve such a
+  # conversation yourself, then run the graph again. One thing recheck does NOT
+  # cover, because no node can: a required approving review nobody has given.
+  # `review_decision: REVIEW_REQUIRED` on recheck's line means that — the merge
+  # below will refuse `--admin` over it, and whether to wait for that approval
+  # is yours.
   # What is left here is the decision the gate is for: whether this change
   # should land. One thing worth knowing before you type --approve: if recheck
-  # came back UNSETTLED, the checks never concluded on that SHA, and merge will
-  # answer WITHHELD rather than merge past them. Rejecting is the cheaper answer
-  # to UNSETTLED — it ends the run without spending merge's session — and a
-  # fresh run once CI has settled is the way back. A LATCHED recheck never
-  # reaches this gate at all: it fails the node and halts the run, and the act
-  # that unsticks the PR is on the first line of `<run-id>/failed/recheck.out`.
+  # came back UNSETTLED, the checks never concluded on that SHA or a person's
+  # conversation is still open, and merge will answer WITHHELD rather than merge
+  # past either. Rejecting is the cheaper answer to UNSETTLED — it ends the run
+  # without spending merge's session — and a fresh run once CI has settled, or
+  # once a person has resolved the thread, is the way back. A LATCHED recheck
+  # never reaches this gate at all: it fails the node and halts the run, and the
+  # act that unsticks the PR is on the first line of
+  # `<run-id>/failed/recheck.out`.
   - id: approve-merge
     type: gate
     depends_on: [recheck]
@@ -823,9 +873,11 @@ nodes:
       approval line for the head and read every reviewer's review on that
       SHA, so you do not wait for anything and you do not re-judge them. If
       recheck's verdict begins with UNSETTLED, its wait ran out with a check
-      still pending on that SHA: do NOT merge, do NOT resolve any thread, do
-      NOT wait for it yourself, and answer WITHHELD naming the SHA and the
-      check recheck left pending. If it begins with RECHECKED, the PR was
+      still pending on that SHA, or it found an unresolved review thread
+      somebody other than coderabbitai started: do NOT merge, do NOT resolve
+      any thread, do NOT wait for it yourself, and answer WITHHELD naming the
+      SHA and what recheck left unsettled — the pending check, or each such
+      thread as author and url. If it begins with RECHECKED, the PR was
       green on the SHA named there and you may merge.
       Run every command below EXACTLY as written, one command per Bash call.
         0. Establish the state BEFORE you change it:
@@ -838,17 +890,33 @@ nodes:
            — a check against a stale or truncated `origin/main` can miss a
            merge that really landed and send this node into a second false
            FAIL. Then report MERGED <sha> for the merge that already landed.
-        1. Resolve every review conversation, because main requires
-           conversation resolution and the merge is refused while one is
-           open. List the threads:
+        1. Review conversations. main requires conversation resolution, so
+           the merge is refused while one is open — but this node resolves
+           ONLY threads whose first comment's author is coderabbitai. The
+           owner comments through the same GitHub account the agents use, so
+           a thread anyone else started may be a person's word, and the
+           engine never resolves a person's conversation. List the threads:
              gh api graphql \
                -f query='query($owner: String!, $repo: String!, $pr: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved path comments(first: 1) { nodes { url author { login } } } } } } } }' \
-               -F owner='{owner}' -F repo='{repo}' -F pr={{ inputs.pr }}
-           If `pageInfo.hasNextPage` is true, run it again with
-           `-F after=<endCursor>` appended, until it is false. Every node
-           whose `isResolved` is false is an unresolved thread; its author
-           and url are those of its first comment. Resolve each one, by its
-           `id`:
+               -F owner='{owner}' -F repo='{repo}' -F pr={{ inputs.pr }} \
+               --jq '.data.repository.pullRequest.reviewThreads
+                     | {has_next_page: .pageInfo.hasNextPage, end_cursor: .pageInfo.endCursor,
+                        unresolved: [.nodes[] | select(.isResolved | not)
+                                     | (.comments.nodes[0] // {}) as $first
+                                     | {id, path, url: $first.url, author: $first.author.login,
+                                        coderabbit: ($first.author.login == "coderabbitai")}]}'
+           If `has_next_page` is true, run it again with
+           `-F after=<end_cursor>` appended, until it is false. Read EVERY
+           page before you resolve anything. `unresolved`, across every page,
+           is every unresolved thread with the `author` and `url` of its
+           first comment; `coderabbit` is true when that author is
+           `coderabbitai`.
+           If ANY unresolved thread has `coderabbit` false, resolve NOTHING
+           and do NOT go on to step 2: answer WITHHELD naming those threads,
+           one per line as author and url, and say each must be resolved by
+           a person before merging.
+           Otherwise every unresolved thread is coderabbitai's. Resolve each
+           one, by its `id`:
              gh api graphql \
                -f query='mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }' \
                -F id=<thread id>
@@ -856,7 +924,7 @@ nodes:
            fails, or any resolution fails or does not come back resolved, do
            NOT go on to step 2: answer WITHHELD naming the failure — the
            command, the thread and what gh said. Name every thread you
-           resolved, as author, path and url, in your report.
+           resolved, as path and url, in your report.
         2. `gh pr merge {{ inputs.pr }} --squash --delete-branch`. Try the
            plain merge FIRST, with no `--admin`. Add `--admin` only when ALL
            THREE hold: the plain merge failed on branch-protection or
@@ -894,7 +962,7 @@ nodes:
         - MERGED <sha> — the squash merge has landed. The merge commit SHA
           comes immediately after the token with nothing in between
           (`MERGED 4f2a1c9`), then a one-line ledger of what shipped, then
-          the threads step 1 resolved (author, path, url), one per line.
+          the threads step 1 resolved (path, url), one per line.
         - WITHHELD <reason> — you decided NOT to merge and the PR is still
           open. The blocking fact comes immediately after the token
           (`WITHHELD recheck left test pending on 4f2a1c9`). This is a
@@ -903,8 +971,9 @@ nodes:
           answer — recheck is what waits, so the case that reaches here is an
           UNSETTLED recheck the operator approved over anyway, and that one
           PASSES. After a RECHECKED recheck, WITHHELD is still the honest
-          answer when the merge was refused (a thread that would not resolve,
-          a denied `gh pr merge`, an `--admin` you may not use), but the
+          answer when the merge was refused (an unresolved thread
+          coderabbitai did not start, a thread that would not resolve, a
+          denied `gh pr merge`, an `--admin` you may not use), but the
           engine checks the PR on GitHub after you reply and that node FAILS,
           so the run halts for the operator. Do not dress a refused merge up
           as anything else to avoid that: the halt is the point. Name any
@@ -925,7 +994,8 @@ nodes:
     # them a re-run cannot tell a PR nobody merged from one this node merged
     # before failing its own verdict check, and blindly re-enters
     # `gh pr merge`. They add no mutation — see step 0 and ADR 0019.
-    # `gh api graphql` lists and resolves the review threads (step 1). It
+    # `gh api graphql` lists the review threads and resolves coderabbitai's
+    # (step 1). It
     # admits any GraphQL call, not just those two, so the prompt is what
     # narrows it: no prefix rule can tell one query text from another.
     allowed_tools:

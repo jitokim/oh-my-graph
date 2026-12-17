@@ -2199,8 +2199,9 @@ also carries a `verify` that judges what no model wrote this turn —
 `RECHECKED <sha>` it passes only if the PR is MERGED at exactly that 40-hex
 head; after `UNSETTLED`, only if the PR is still OPEN. A `WITHHELD` after
 `RECHECKED` — a denied merge, a refused `--admin`, a review thread `merge`
-could not list or resolve (#463) — now fails the run, and a queued auto-merge
-fails too, because the graph merges directly. A green
+could not list or resolve, or one it would not resolve because somebody other
+than `coderabbitai` started it (#463) — now fails the run, and a queued
+auto-merge fails too, because the graph merges directly. A green
 `merge-shepherd` run means the PR landed at the SHA `recheck` judged, or was
 deliberately left open after an `UNSETTLED` one.
 
@@ -2271,13 +2272,24 @@ prompt and **not** in the pattern. Three rules, none of them new:
   one naming an older SHA do not count, and the
   comment's author is not checked, because every agent posts through one
   GitHub account. A head with no such line is `LATCHED`, and the act is the
-  reviewer posting one. Admitting
+  reviewer posting one. Review threads follow one rule: the engine never
+  resolves a human's conversation. The owner comments through the agents'
+  GitHub account, so any thread whose first comment is not `coderabbitai`'s
+  may be a person's word. `merge` resolves only `coderabbitai`'s unresolved
+  threads, naming each (path, url), and then merges; finding any other
+  unresolved thread, it resolves nothing and answers `WITHHELD`, listing
+  them (author, url). Admitting
   a state word makes the green-run-merged-nothing class *rarer* — the common
   case, where restarted checks conclude in minutes, now merges — but it does
   not remove it, and a graph that buys this exception owes its header that
   sentence. The exception is also narrower than it was: since 2026-08-11
   `UNSETTLED` may only be written over something that was still MOVING, so the
-  latched conditions that used to reach it now halt instead.
+  latched conditions that used to reach it now halt instead — with one
+  deliberate exception since #463. An unresolved review thread somebody other
+  than `coderabbitai` started is a latch by that axis, yet `recheck` answers
+  `UNSETTLED <sha>` over it and lists it (author, url): the maintainer chose to
+  show a person's open conversation at the gate rather than halt before it,
+  and `merge` withholds over `UNSETTLED` as it always has.
 
 Widening the separator class between a token and its payload is the one
 tolerance worth buying node by node, and the currency is what a false FAIL

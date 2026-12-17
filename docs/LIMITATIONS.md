@@ -208,10 +208,13 @@ has no open issue behind it.
   line. A line naming an older SHA does not count. Two more things follow from
   the graph's shape. Its `recheck` and `merge` nodes hold `Bash(gh api
   graphql *)`, which admits mutations too; only `recheck`'s prompt keeps it
-  from resolving threads. And after the gate, `merge` resolves **every** open
-  review thread before it merges — names each one in its report, and answers
-  `WITHHELD` without merging if listing or resolving fails — so a thread you
-  want answered first is a reason to reject at the gate. CodeRabbit is not in
+  from resolving threads. And after the gate, `merge` resolves every open
+  review thread whose first comment's author is `coderabbitai` before it
+  merges — names each one in its report, and answers `WITHHELD` without
+  merging if listing or resolving fails. A thread anyone else started it never
+  resolves: `recheck` answers `UNSETTLED` and `merge` `WITHHELD` over it. So a
+  `coderabbitai` thread you want answered first is a reason to reject at the
+  gate. CodeRabbit is not in
   any of this: it is advisory, and the graph neither waits for it nor lets its
   `CHANGES_REQUESTED` block a merge
   ([#463](https://github.com/jitokim/oh-my-graph/issues/463)).

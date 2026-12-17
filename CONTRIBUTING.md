@@ -141,6 +141,14 @@ maintainer in a hurry.
   through the same GitHub account, so the author field cannot tell the
   reviewer from the implementer. The line is the reviewer's word that it looked
   at that SHA.
+- `graphs/merge-shepherd.yaml` never resolves a person's conversation. The
+  maintainer comments through the same GitHub account the agents use, so any
+  review thread whose first comment is not `coderabbitai`'s may be a person's
+  word. Its `merge` resolves only `coderabbitai`'s unresolved threads, names
+  each (path, url), and then merges; an unresolved thread anyone else started
+  makes `recheck` answer `UNSETTLED` and `merge` answer `WITHHELD`, each
+  listing it (author, url), and nothing is resolved or merged until a person
+  resolves it.
 - CodeRabbit is **advisory** — not a merge condition. Its findings are read
   and applied or answered like any others, but nothing waits for its review,
   its status check is not judged, and its request for changes blocks nothing.

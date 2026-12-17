@@ -512,7 +512,7 @@ func TestRecheckApprovalLineNeedsTheSHAThenApproved(t *testing.T) {
 }
 
 // TestRecheckAndMergeMayQueryReviewThreads pins the grant #463 added at both
-// nodes: recheck counts the unresolved threads, merge resolves them.
+// nodes: recheck reads the unresolved threads, merge resolves coderabbitai's.
 func TestRecheckAndMergeMayQueryReviewThreads(t *testing.T) {
 	for _, id := range []string{"recheck", "merge"} {
 		n, _ := shepherdPrompt(t, id)
@@ -523,8 +523,9 @@ func TestRecheckAndMergeMayQueryReviewThreads(t *testing.T) {
 }
 
 // TestMergeResolvesThreadsBeforeMerging pins condition (3) of #463: main
-// requires conversation resolution, so merge resolves every unresolved review
-// thread BEFORE `gh pr merge`, names each one, and withholds if it cannot.
+// requires conversation resolution, so merge resolves the unresolved
+// coderabbitai threads BEFORE `gh pr merge`, names each one, and withholds if
+// it cannot.
 func TestMergeResolvesThreadsBeforeMerging(t *testing.T) {
 	merge, prompt := shepherdPrompt(t, "merge")
 	list := strings.Index(prompt, "reviewThreads(")
@@ -540,7 +541,7 @@ func TestMergeResolvesThreadsBeforeMerging(t *testing.T) {
 		"isResolved":  "the listing must say which threads are open",
 		"hasNextPage": "a PR with more than 100 threads must not merge with the rest unresolved",
 		"do NOT go on to step 2: answer WITHHELD naming the failure": "a failed listing or resolution must not merge",
-		"Name every thread you resolved, as author, path and url":    "the report names each resolved thread",
+		"Name every thread you resolved, as path and url":            "the report names each resolved thread",
 	} {
 		if !strings.Contains(prompt, needle) {
 			t.Errorf("merge's prompt never says %q — %s", needle, why)
@@ -553,6 +554,141 @@ func TestMergeResolvesThreadsBeforeMerging(t *testing.T) {
 		if !grantAdmits(merge.AllowedTools, cmd) {
 			t.Errorf("merge's grant %v does not admit %q", merge.AllowedTools, cmd)
 		}
+	}
+}
+
+// threadProjection returns the --jq expression of node id's review-thread
+// listing — the projection that follows its `reviewThreads(` query.
+func threadProjection(t *testing.T, id string) string {
+	t.Helper()
+	n, _ := shepherdPrompt(t, id)
+	for _, m := range regexp.MustCompile(`(?s)--jq '(.*?)'\n`).FindAllStringSubmatch(n.Prompt, -1) {
+		if strings.Contains(m[1], "reviewThreads") {
+			return m[1]
+		}
+	}
+	t.Fatalf("%s's prompt has no --jq projection over reviewThreads", id)
+	return ""
+}
+
+// TestThreadProjectionSplitsCodeRabbitFromEveryoneElse runs the review-thread
+// projection recheck and merge share over one fixture page. The maintainer's
+// rule (#463): the engine never resolves a human's conversation, and since the
+// owner comments through the agents' GitHub account, any thread whose first
+// comment is not coderabbitai's may be one. So `coderabbit` must be true for
+// that author ONLY — a thread with no author or no comments is somebody's.
+func TestThreadProjectionSplitsCodeRabbitFromEveryoneElse(t *testing.T) {
+	jq, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skip("no jq on PATH")
+	}
+	recheckExpr, mergeExpr := threadProjection(t, "recheck"), threadProjection(t, "merge")
+	if strings.Join(strings.Fields(recheckExpr), " ") != strings.Join(strings.Fields(mergeExpr), " ") {
+		t.Errorf("recheck and merge project the threads differently — recheck must judge exactly what merge will act on:\nrecheck: %s\nmerge:   %s", recheckExpr, mergeExpr)
+	}
+	for _, id := range []string{"recheck", "merge"} {
+		_, prompt := shepherdPrompt(t, id)
+		for _, needle := range []string{
+			"reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }",
+			"comments(first: 1) { nodes { url author { login } } }",
+			"If `has_next_page` is true, run it again with `-F after=<end_cursor>` appended, until it is false.",
+		} {
+			if !strings.Contains(prompt, needle) {
+				t.Errorf("%s's thread listing lacks %q — both nodes read every page the same way", id, needle)
+			}
+		}
+	}
+	const page = `{"data":{"repository":{"pullRequest":{"reviewThreads":{
+ "pageInfo":{"hasNextPage":true,"endCursor":"Y3Vyc29y"},
+ "nodes":[
+  {"id":"PRRT_done","isResolved":true,"path":"a.go","comments":{"nodes":[{"url":"https://x/1","author":{"login":"jitokim"}}]}},
+  {"id":"PRRT_bot","isResolved":false,"path":"b.go","comments":{"nodes":[{"url":"https://x/2","author":{"login":"coderabbitai"}}]}},
+  {"id":"PRRT_owner","isResolved":false,"path":"c.go","comments":{"nodes":[{"url":"https://x/3","author":{"login":"jitokim"}}]}},
+  {"id":"PRRT_ghost","isResolved":false,"path":"d.go","comments":{"nodes":[{"url":"https://x/4","author":null}]}},
+  {"id":"PRRT_empty","isResolved":false,"path":"e.go","comments":{"nodes":[]}}]}}}}}`
+	cmd := exec.Command(jq, "-c", recheckExpr)
+	cmd.Stdin = strings.NewReader(page)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("jq: %v", err)
+	}
+	type thread struct {
+		ID         string  `json:"id"`
+		Path       string  `json:"path"`
+		URL        *string `json:"url"`
+		Author     *string `json:"author"`
+		CodeRabbit bool    `json:"coderabbit"`
+	}
+	var got struct {
+		HasNextPage bool     `json:"has_next_page"`
+		EndCursor   string   `json:"end_cursor"`
+		Unresolved  []thread `json:"unresolved"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %s: %v", out, err)
+	}
+	if !got.HasNextPage || got.EndCursor != "Y3Vyc29y" {
+		t.Errorf("page info = %v %q, want true %q — without it a second page goes unread", got.HasNextPage, got.EndCursor, "Y3Vyc29y")
+	}
+	want := map[string]bool{"PRRT_bot": true, "PRRT_owner": false, "PRRT_ghost": false, "PRRT_empty": false}
+	if len(got.Unresolved) != len(want) {
+		t.Fatalf("unresolved = %s, want the four unresolved threads only", out)
+	}
+	for _, th := range got.Unresolved {
+		if w, ok := want[th.ID]; !ok || th.CodeRabbit != w {
+			t.Errorf("%s coderabbit = %v, want %v", th.ID, th.CodeRabbit, w)
+		}
+		if th.ID == "PRRT_owner" && (th.Author == nil || *th.Author != "jitokim" || th.URL == nil || *th.URL != "https://x/3") {
+			t.Errorf("the owner's thread lost its author or url, which recheck and merge must list: %s", out)
+		}
+	}
+}
+
+// TestRecheckIsUnsettledOverAThreadCodeRabbitDidNotStart pins recheck's half
+// of the rule: an unresolved thread whose first comment is not coderabbitai's
+// makes the verdict UNSETTLED <sha> — the passing token, so the operator sees
+// it at the gate — listing each such thread with author and url.
+func TestRecheckIsUnsettledOverAThreadCodeRabbitDidNotStart(t *testing.T) {
+	recheck, prompt := shepherdPrompt(t, "recheck")
+	for needle, why := range map[string]string{
+		"If ANY such thread is unresolved, your verdict is UNSETTLED <sha> — not RECHECKED, however green the rest is":  "a person's open conversation must never reach a RECHECKED",
+		"list each such thread as author and url, and say the conversation must be resolved by a person before merging": "the operator must see whose conversation it is and where",
+		"every unresolved review thread has `coderabbit` true":                                                          "GREEN includes the thread rule",
+		"A thread whose `coderabbit` is true you only COUNT":                                                            "coderabbitai's threads are merge's to resolve, not recheck's to judge",
+		"Read the threads again on your LAST read before you answer RECHECKED":                                          "a thread opened during the wait counts",
+		"you must not resolve a thread or change anything here":                                                         "recheck only reads",
+	} {
+		if !strings.Contains(prompt, needle) {
+			t.Errorf("recheck's prompt never says %q — %s", needle, why)
+		}
+	}
+	// The example verdict the prompt gives for this case passes the gate's
+	// pattern, unchanged since #463, so the run reaches approve-merge.
+	reply := "UNSETTLED c80872cfaa805d7e9ec3b3cba9ed4c8cf7f3950f — 1 unresolved review thread not started by coderabbitai\njitokim https://github.com/o/r/pull/1#discussion_r1 — the conversation must be resolved by a person before merging"
+	if !regexp.MustCompile(recheck.SuccessCheck.ResultMatches).MatchString(reply) {
+		t.Errorf("recheck's pattern rejects the UNSETTLED it is told to write over a person's thread:\n%s", reply)
+	}
+}
+
+// TestMergeResolvesOnlyCodeRabbitThreads pins merge's half: it resolves only
+// threads coderabbitai started, and one anyone else started stops it before it
+// resolves anything — WITHHELD, listing author and url, no merge.
+func TestMergeResolvesOnlyCodeRabbitThreads(t *testing.T) {
+	_, prompt := shepherdPrompt(t, "merge")
+	for needle, why := range map[string]string{
+		"this node resolves ONLY threads whose first comment's author is coderabbitai": "the engine never resolves a human's conversation",
+		"Read EVERY page before you resolve anything":                                  "a person's thread on page two must stop the merge before page one is resolved",
+		"If ANY unresolved thread has `coderabbit` false, resolve NOTHING and do NOT go on to step 2: answer WITHHELD naming those threads, one per line as author and url": "a person's thread withholds the merge and is listed",
+		"Otherwise every unresolved thread is coderabbitai's. Resolve each one":                                                                                             "only the all-coderabbitai case resolves",
+	} {
+		if !strings.Contains(prompt, needle) {
+			t.Errorf("merge's prompt never says %q — %s", needle, why)
+		}
+	}
+	withhold := strings.Index(prompt, "resolve NOTHING")
+	resolve := strings.Index(prompt, "resolveReviewThread")
+	if withhold < 0 || resolve < 0 || withhold > resolve {
+		t.Errorf("merge must withhold over a person's thread (%d) before it is told how to resolve one (%d)", withhold, resolve)
 	}
 }
 
