@@ -27,13 +27,13 @@ const shepherdGraphPath = "../../graphs/merge-shepherd.yaml"
 
 // shepherdNode names a checked node and where it builds its worktree. verify is
 // the only one since #463 removed triage; the table stays so the tests below
-// read the node's id and path from one place. The paths stay fixed under /tmp because the shipped verify command
-// hard-codes them, so t.TempDir() cannot stand in. Every test uses PR numbers no
-// real run would use, and the numbers are per process — derived from the
-// process ID by shepherdPR — so two overlapping test runs on one machine never
-// share a path or ref. Leftovers from an aborted earlier run are cleared:
-// addWorktree and clearShepherdDir both RemoveAll the path first and register a
-// cleanup that removes it again.
+// read the node's id and path from one place. The paths stay fixed under /tmp
+// because the shipped verify command hard-codes them, so t.TempDir() cannot
+// stand in. Every test uses PR numbers no real run would use, and the numbers
+// are per process — derived from the process ID by shepherdPR — so two
+// overlapping test runs on one machine never share a path or ref. Leftovers
+// from an aborted earlier run are cleared: addWorktree and clearShepherdDir
+// both RemoveAll the path first and register a cleanup that removes it again.
 type shepherdNode struct {
 	id  string
 	dir string // printf format taking the PR number
