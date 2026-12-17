@@ -2209,9 +2209,10 @@ deliberately left open after an `UNSETTLED` one.
 absent.** A node that *waits* has one more outcome than a node that decides:
 the thing it waited for concluded well, it is stuck on something no waiting
 reaches, or it had not concluded when the timeout arrived.
-`merge-shepherd`'s `recheck` — the re-wait for the check rollup and the
-approval line on the current head — is the shipped case, and it writes all
-three. The pattern is
+`merge-shepherd`'s `recheck` — the re-wait for the check rollup on the
+current head, which also requires an approval line naming that head (a
+missing one is `LATCHED` at once, never waited for) — is the shipped case,
+and it writes all three. The pattern is
 ``'^[*_`\s]*(RECHECKED|UNSETTLED)[*_`\s:]+[0-9a-fA-F]{7,40}\b'``; the stuck
 outcome is `LATCHED <sha> — <what>; unblock: <act>`, which appears in the
 prompt and **not** in the pattern. Three rules, none of them new:
@@ -3704,7 +3705,7 @@ off.
     scope on the rule and no `--add-dir`; `--setting-sources ""` withholds
     settings, not files. `childenv.Scrub` (`internal/runner/cli.go:394`)
     deletes four API-key variables and nothing else. Under `--runtime codex`
-    the `--sandbox` value (`internal/runner/codex_protocol.go:62`) bounds
+    the `--sandbox` value (`internal/runner/codex_protocol.go:65`) bounds
     writes and the network, not reads, and SECURITY.md already says to treat
     a Codex node's read access to your home directory as unrestricted. So a
     planted admitted fragment can make its read-only node read any file the

@@ -198,10 +198,10 @@ has no open issue behind it.
   in `<run-id>/failed/<node>.out` once the loop is exhausted — the copy meant
   for a human, whose path the run prints as it saves it
   (`✎ <node>  reply saved: …`).
-- **`merge-shepherd`'s approval line is a claim, not a signature.** `recheck`
-  merges only on a PR comment line that starts `Reviewed-by:` and carries a
-  7-40 character hex prefix of the head SHA followed by one space and the word
-  `approved`. It does not check who wrote the comment: every agent posts
+- **`merge-shepherd`'s approval line is a claim, not a signature.**
+  `merge-shepherd` merges only when `recheck` finds a PR comment line that
+  starts `Reviewed-by:` and carries a 7-40 character hex prefix of the head SHA
+  followed by one space and the word `approved`. It does not check who wrote the comment: every agent posts
   through the same GitHub account, so the author field cannot tell the
   reviewer from the implementer, and nothing in GitHub stops another agent on
   that account from writing the line. A line naming an older SHA does not

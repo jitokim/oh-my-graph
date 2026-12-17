@@ -837,11 +837,12 @@ takes a PR number, verifies its head locally in a throwaway worktree, marks
 it ready, waits for CI, rechecks the head, pauses at a human approval gate,
 resolves the review threads and merges — the operator's by-hand
 PR-shepherding loop, pinned in YAML. A PR merges on its current head SHA when
-three things hold: a PR comment carries an approval line (`Reviewed-by:`,
+four things hold: a PR comment carries an approval line (`Reviewed-by:`,
 then a 7-40 character hex prefix of the head SHA followed by one space and
 the word `approved` — the format is in [CONTRIBUTING](../CONTRIBUTING.md));
-every check-rollup entry concluded SUCCESS, SKIPPED or NEUTRAL; and every
-review thread is resolved. `merge` resolves, after the gate, only the
+every check-rollup entry concluded SUCCESS, SKIPPED or NEUTRAL; no reviewer
+other than `coderabbitai` holds an open request for changes; and every review
+thread is resolved. `merge` resolves, after the gate, only the
 unresolved threads whose first comment's author is `coderabbitai`, naming
 each (path, url) in its report. The engine never resolves a human's
 conversation: the owner comments through the same GitHub account, so an
