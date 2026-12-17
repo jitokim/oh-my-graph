@@ -39,10 +39,11 @@
 # never a way past an unfinished review (it may only grease merge-queue
 # mechanics once the review is complete — see CONTRIBUTING).
 #
-# Out of scope: bot-authored PRs (Dependabot). A bot PR has no approval line and
-# no changelog fragment. Do not run this graph on one. A bot PR lands BY HAND: an independent review approval,
-# `gh pr checks <pr>` all green, then `gh pr merge <pr> --squash --delete-branch`
-# (#459).
+# Out of scope: bot-authored PRs (Dependabot). A bot PR carries no changelog
+# fragment, so the `changelog` CI job is red and ready-and-wait answers LATCHED.
+# Do not run this graph on one. A bot PR lands BY HAND: an independent review
+# approval, `gh pr checks <pr>` all green, then
+# `gh pr merge <pr> --squash --delete-branch` (#459).
 #
 # Clean tree required: verify and merge run `git`/`make` inside the repo you
 # point at. The PR itself is only ever touched through a THROWAWAY worktree
