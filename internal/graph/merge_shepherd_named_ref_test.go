@@ -15,7 +15,7 @@ import (
 	"github.com/jitokim/oh-my-graph/internal/handoff"
 )
 
-// #360: merge-shepherd's verify and triage nodes used to test `FETCH_HEAD`,
+// #360: merge-shepherd's verify node used to test `FETCH_HEAD`,
 // which any concurrent fetch in the repo moves. They now fetch the PR head into
 // a named, content-addressed ref and build the worktree at the SHA, and the
 // engine checks the worktree HEAD against the PR's headRefOid, then removes the
@@ -25,8 +25,9 @@ import (
 
 const shepherdGraphPath = "../../graphs/merge-shepherd.yaml"
 
-// shepherdNode names one of the two checked nodes and where it builds its
-// worktree. The paths stay fixed under /tmp because the shipped verify command
+// shepherdNode names a checked node and where it builds its worktree. verify is
+// the only one since #463 removed triage; the table stays so the tests below
+// read the node's id and path from one place. The paths stay fixed under /tmp because the shipped verify command
 // hard-codes them, so t.TempDir() cannot stand in. Every test uses PR numbers no
 // real run would use, and the numbers are per process — derived from the
 // process ID by shepherdPR — so two overlapping test runs on one machine never
@@ -40,7 +41,6 @@ type shepherdNode struct {
 
 var shepherdNodes = []shepherdNode{
 	{id: "verify", dir: "/tmp/shepherd-%s"},
-	{id: "triage", dir: "/tmp/shepherd-triage-%s"},
 }
 
 // shepherdPR returns a fake PR number unique to this test process: the fixed
@@ -74,10 +74,6 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
 	return strings.TrimSpace(string(out))
-}
-
-func gitOK(dir string, args ...string) bool {
-	return exec.Command("git", append([]string{"-C", dir}, args...)...).Run() == nil
 }
 
 // shepherdFixture is a bare origin, the repo the node runs in (a clone of it),
@@ -425,8 +421,6 @@ func TestMergeShepherd360InterleavedRunsKeepTheirOwnHead(t *testing.T) {
 	}{
 		{"A then B", shepherdPR(11), shepherdPR(12), 0, "verify"},
 		{"B then A", shepherdPR(13), shepherdPR(14), 1, "verify"},
-		{"A then B triage", shepherdPR(15), shepherdPR(16), 0, "triage"},
-		{"B then A triage", shepherdPR(17), shepherdPR(18), 1, "triage"},
 	}
 	for _, o := range orders {
 		t.Run(o.name, func(t *testing.T) {
@@ -463,48 +457,12 @@ func TestMergeShepherd360InterleavedRunsKeepTheirOwnHead(t *testing.T) {
 	}
 }
 
-// Requirement 8: triage commits in its worktree and pushes HEAD to the PR
-// branch; the PR head is then the new commit, and the check must pass.
-func TestMergeShepherd360LegitimateTriagePushPassesCheck(t *testing.T) {
-	fx := newShepherdFixture(t)
-	pr := shepherdPR(21)
-	sha := fx.openPR(t, pr)
-	var triage shepherdNode
-	for _, c := range shepherdNodes {
-		if c.id == "triage" {
-			triage = c
-		}
-	}
-	dir := fmt.Sprintf(triage.dir, pr)
-	fx.prescribedRun(t, pr, sha, dir)
-
-	gitIn(t, dir, "commit", "--allow-empty", "-m", "triage fix")
-	fixed := gitIn(t, dir, "rev-parse", "HEAD")
-	if fixed == sha {
-		t.Fatal("setup: commit did not move HEAD")
-	}
-	gitIn(t, dir, "push", "origin", "HEAD:refs/heads/pr-"+pr)
-	if got := gitIn(t, fx.origin, "rev-parse", "refs/heads/pr-"+pr); got != fixed {
-		t.Fatalf("push did not land: origin has %s, want %s", got, fixed)
-	}
-	fx.setGHHead(t, pr, fixed)
-
-	out, ok := fx.runCheck(t, loadShepherdNode(t, "triage"), pr)
-	if !ok {
-		t.Errorf("a legitimate triage push failed its check: %s", out)
-	}
-	if gitOK(fx.repo, "rev-parse", "--verify", "--quiet", "refs/omg-shepherd/pr-"+pr+"/"+sha) {
-		t.Error("the run's ref survived a passing check")
-	}
-}
-
 // #360, split cleanup: the engine verify runs only after result_matches
 // passes, so on a non-passing verdict the agent must remove its own worktree
 // and ref, and on a passing one it must leave them for the engine check.
 // Each node's verdict tokens, as its prompt and result_matches spell them.
 var shepherdVerdicts = map[string]struct{ pass, fail string }{
 	"verify": {pass: "PASS", fail: "FAIL"},
-	"triage": {pass: "TRIAGED", fail: "BLOCKED"},
 }
 
 // verdictWindows returns, for every occurrence of the token after the
@@ -598,68 +556,5 @@ func TestMergeShepherd360GrantCoversAgentCleanup(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// #360, fork guard: pushing HEAD:refs/heads/BRANCH for a cross-repository PR
-// would create or move a same-named branch in the BASE repository, so triage
-// asks gh whether the PR is from a fork before it can push, and if so cleans
-// up and answers `BLOCKED fork PR`. That verdict deliberately does NOT match
-// result_matches (c): like every BLOCKED it fails the node, so a fork PR stops
-// the run before the merge gate.
-func TestMergeShepherd360TriageRefusesForkPRPush(t *testing.T) {
-	var sn shepherdNode
-	for _, n := range shepherdNodes {
-		if n.id == "triage" {
-			sn = n
-		}
-	}
-	triage := loadShepherdNode(t, sn.id)
-	prompt := triage.Prompt
-
-	fork, push := strings.Index(prompt, "isCrossRepository"), strings.Index(prompt, "push origin")
-	if fork < 0 || push < 0 || fork > push {
-		t.Errorf("isCrossRepository at %d must come before the first push origin at %d", fork, push)
-	}
-
-	dir := fmt.Sprintf(sn.dir, "{{ inputs.pr }}")
-	removeWT := "git worktree remove --force " + dir
-	removeRef := "git update-ref -d refs/omg-shepherd/pr-{{ inputs.pr }}/SHA"
-	cleans := false
-	for _, w := range verdictWindows(t, prompt, dir, "BLOCKED fork PR", "TRIAGED") {
-		if strings.Contains(w, removeWT) && strings.Contains(w, removeRef) {
-			cleans = true
-		}
-	}
-	if !cleans {
-		t.Errorf("no BLOCKED fork PR instruction names both %q and %q", removeWT, removeRef)
-	}
-
-	// Fail closed (#360 review): the push is allowed only on a verified
-	// `false`; an error, empty or unexpected answer must block like `true`.
-	flat := strings.Join(strings.Fields(prompt), " ")
-	for _, want := range []string{
-		"continue ONLY if the command succeeded and printed exactly `false`",
-		"push — only when step 7 succeeded and printed exactly `false`",
-	} {
-		if !strings.Contains(flat, want) {
-			t.Errorf("triage must allow the push only on a verified `false` (missing %q)", want)
-		}
-	}
-	if strings.Contains(flat, "never when step 7 printed `true`") {
-		t.Errorf("triage still blocks only on `true`; it must fail closed")
-	}
-
-	re := regexp.MustCompile(triage.SuccessCheck.ResultMatches)
-	if re.MatchString("BLOCKED fork PR — pushing would write the base repository") {
-		t.Errorf("result_matches %q passes a BLOCKED fork PR verdict", re)
-	}
-	if !re.MatchString("TRIAGED 0") {
-		t.Errorf("result_matches %q no longer passes TRIAGED 0", re)
-	}
-
-	cmd := "gh pr view " + shepherdPR(32) + " --json isCrossRepository --jq .isCrossRepository"
-	if !bashGrantPermits(triage.AllowedTools, cmd) {
-		t.Errorf("allowed_tools %v does not permit %q", triage.AllowedTools, cmd)
 	}
 }
