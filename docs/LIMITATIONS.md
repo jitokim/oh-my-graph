@@ -1,7 +1,7 @@
 # Limitations & platform notes
 
 Detail moved out of the README: the full platform-support notes, the honest
-gaps as of **v0.21.0**, and what is deliberately deferred. Where a gap has
+gaps as of **v0.22.0**, and what is deliberately deferred. Where a gap has
 already been closed on `main` but not in a tagged release, this file says so
 in the paragraph that describes it rather than in the stamp.
 
@@ -51,7 +51,7 @@ On Windows, prefer WSL.
 
 ## Known limitations
 
-Honest gaps as of v0.21.0. **This file is where they are tracked** — the issue
+Honest gaps as of v0.22.0. **This file is where they are tracked** — the issue
 numbers below name the *closed* issue each gap was carved out of, which is
 provenance, not a tracker: those issues asked for the feature that shipped,
 and were closed when it did. What survived the feature is the paragraph, here.
@@ -198,10 +198,10 @@ has no open issue behind it.
   in `<run-id>/failed/<node>.out` once the loop is exhausted — the copy meant
   for a human, whose path the run prints as it saves it
   (`✎ <node>  reply saved: …`).
-- **`merge-shepherd`'s approval line is a claim, not a signature.** `recheck`
-  merges only on a PR comment line that starts `Reviewed-by:` and carries a
-  7-40 character hex prefix of the head SHA followed by one space and the word
-  `approved`. It does not check who wrote the comment: every agent posts
+- **`merge-shepherd`'s approval line is a claim, not a signature.**
+  `merge-shepherd` merges only when `recheck` finds a PR comment line that
+  starts `Reviewed-by:` and carries a 7-40 character hex prefix of the head SHA
+  followed by one space and the word `approved`. It does not check who wrote the comment: every agent posts
   through the same GitHub account, so the author field cannot tell the
   reviewer from the implementer, and nothing in GitHub stops another agent on
   that account from writing the line. A line naming an older SHA does not
@@ -774,7 +774,7 @@ See [Deferred](#deferred-not-implemented) below for the full out-of-scope list.
 
 ## Deferred (not implemented)
 
-Called out honestly — these are **not** implemented as of v0.21.0:
+Called out honestly — these are **not** implemented as of v0.22.0:
 
 - parallel-group sugar / any DSL beyond `depends_on`. (Retry is *not* on this
   list any more: a node's `retry` carries `max` **and** `on`, a per-cause
