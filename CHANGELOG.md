@@ -64,7 +64,17 @@ sync with README.md. Not wrong but worth knowing: `.oh-my-graph-go/` is never
 removed after a run; its `.gitignore` keeps it out of git, and the #457 entry
 below now says so.
 
-Release QA: pending
+Release QA: PASS on cd65658 (binary built from the PR head, oh-my-graph
+0.22.0). make local passed. make smoke (claude) passed, run
+20261217-174656.380988583-1: write verified, critique exit-only, own fresh
+directory. make smoke-codex (codex-cli 0.171.0) passed, run
+20261217-174711.531013191-1: write verified, critique exit-only, own fresh
+directory. On real Codex a workspace-write node ran `go vet
+./internal/runstate` on a repo clone with GOCACHE in
+`.oh-my-graph-go/cache` (run 20261217-175014.781840807-1); the same graph
+on 0.21.0 failed on the read-only `~/.cache/go-build` (run
+20261217-175025.658433722-1). Its commit still fails on the read-only
+`.git`.
 
 ### Changed
 
