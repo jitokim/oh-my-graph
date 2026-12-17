@@ -847,9 +847,10 @@ approval line's author is not checked, because every agent posts through one
 GitHub account. CodeRabbit is advisory: the graph never waits for it, never
 asks it for a review, ignores its check-rollup entry, and its
 `CHANGES_REQUESTED` latches nothing. No node pushes a commit (#463).
-Bot-authored PRs (Dependabot) are out of scope: a bot PR has no approval line
-and no changelog fragment. A bot PR lands by hand instead, after an
-independent review approval and once `gh pr checks <pr>` is all green, with
+Bot-authored PRs (Dependabot) are out of scope: a bot PR carries no changelog
+fragment, so the `changelog` CI job is red and `ready-and-wait` answers
+`LATCHED`. A bot PR lands by hand instead, after an independent review
+approval and once `gh pr checks <pr>` is all green, with
 `gh pr merge <pr> --squash --delete-branch` (#459). The second wait
 (`recheck`) is why the gate is a decision rather than a chore: it judges the
 FINAL SHA and says which one, finds the approval line for that SHA, and reads
