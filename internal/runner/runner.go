@@ -104,6 +104,11 @@ type NodeInvocation struct {
 	// argv is built; Codex leaves it empty until thread.started. It is not
 	// exported to the scheduler.
 	sessionID string
+	// childEnv is protocol state owned by CLIRunner, like sessionID: the
+	// entries a protocol's prepareChildEnv returned, set over the scrubbed
+	// parent environment by buildCmd. Codex fills it for a workspace-write
+	// node (the in-workspace Go cache, #457); Claude leaves it nil.
+	childEnv []string
 	// Agent, when non-empty, is the name of a Claude Code subagent (as defined
 	// in the user's own ~/.claude/agents or <cwd>/.claude/agents) this node
 	// runs as, rendered as `--agent <name>`. The node then inherits that
