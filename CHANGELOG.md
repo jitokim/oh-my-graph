@@ -17,6 +17,99 @@ pull requests never edit a common file
 ([ADR 0042](docs/adr/0042-a-changelog-entry-is-a-file-the-pr-owns.md)). What
 has landed since the last release is the list of files in that directory.
 
+## [v0.22.0] - 2026-12-18
+
+**A small release.** A Codex `workspace-write` node can now run Go builds and
+tests: before spawning it the engine points GOCACHE and GOTMPDIR at
+`.oh-my-graph-go/cache` and `.oh-my-graph-go/tmp` inside the node's working
+directory, which its sandbox lets it write
+([#457](https://github.com/jitokim/oh-my-graph/issues/457), cache half).
+`merge-shepherd` no longer depends on CodeRabbit: it merges a PR's head when a
+PR comment carries a `Reviewed-by:` approval line naming that head SHA, every
+check-rollup entry is green and no reviewer other than `coderabbitai` holds an
+open request for changes; `merge` then resolves only CodeRabbit's review
+threads, and holds on anyone else's open conversation instead of resolving it
+([#463](https://github.com/jitokim/oh-my-graph/issues/463)).
+
+**Open follow-ups.**
+[#457](https://github.com/jitokim/oh-my-graph/issues/457): whether Codex nodes
+may write `.git`, or the engine commits their work, still awaits the
+maintainer's decision.
+[#438](https://github.com/jitokim/oh-my-graph/issues/438): making a planned
+node's own push attributable in `auto`, and failing closed when attribution is
+unavailable, awaits the same decision.
+[#449](https://github.com/jitokim/oh-my-graph/issues/449): a concurrent commit
+in hq was attributed to a run; it awaits the same decision.
+
+This release's rotating meta-review took **docs** as its subject.
+Meta-review (docs): we asked whether every user-facing doc claim added since
+v0.21.0 matches what the shipped code and graph actually do; we checked 89
+claims (33 on the Codex Go cache, 56 on `merge-shepherd`) in README.md,
+README.ko.md, docs/LIMITATIONS.md, DESIGN.md, the changelog entries,
+CONTRIBUTING.md, docs/EXAMPLES.md and `.coderabbit.yaml`, against
+`internal/runner/codex_protocol.go` and its prepare code (the hook and
+`buildCmd` in `internal/runner/cli.go`, and the `working tree:` read in
+`internal/worktree/git.go`) and `graphs/merge-shepherd.yaml`. 84 matched and 5
+were wrong, all in docs, and each is corrected in this release. (1) DESIGN.md
+cited the Codex `--sandbox` value at `codex_protocol.go:62`; it moved to `:65`
+when the Go-cache code was added. (2) DESIGN.md called `recheck` a re-wait for
+the check rollup *and the approval line*; the approval line is never waited
+for, and a head without one is `LATCHED` at once. (3) docs/EXAMPLES.md said a
+PR merges when three things hold; there are four, the missing one being that
+no reviewer other than `coderabbitai` holds an open request for changes.
+(4) docs/LIMITATIONS.md said `recheck` merges; `recheck` only reads and
+judges, and `merge` merges. (5) The #463 changelog entry left out the same
+fourth condition as (3); the entry below states it. README.ko.md was found in
+sync with README.md. Not wrong but worth knowing: `.oh-my-graph-go/` is never
+removed after a run; its `.gitignore` keeps it out of git, and the #457 entry
+below now says so.
+
+Release QA: pending
+
+### Changed
+
+- **`merge-shepherd` merges on an approval line, green CI and resolved
+  threads — CodeRabbit is advisory.** A PR now merges on its current head SHA
+  when a PR comment carries a `Reviewed-by:` line in which a 7-40 character
+  hex prefix of the head SHA is followed by one space and the word `approved`
+  (`<sha> not approved` does not count), every check-rollup entry
+  concluded SUCCESS, SKIPPED or NEUTRAL, with CodeRabbit's entries ignored,
+  and no reviewer other than `coderabbitai` holds an open request for changes.
+  After the approval gate, `merge` resolves only the open review threads
+  whose first comment's author is `coderabbitai`, names each one (path, url)
+  in its report, and answers `WITHHELD` without merging if listing or
+  resolving fails. The engine never resolves a human's conversation: an
+  unresolved thread anyone else started makes `recheck` answer `UNSETTLED`
+  and `merge` answer `WITHHELD` without resolving anything, each listing it
+  (author, url). A line naming an older SHA does not count. The comment's
+  author is not checked, because every agent posts through one GitHub account.
+  The `triage` node is gone and no node pushes a commit: the chain is now
+  `verify` → `ready-and-wait` → `recheck` → `approve-merge` → `merge`. The
+  graph never waits for CodeRabbit, never posts `@coderabbitai review`, and a
+  CodeRabbit `CHANGES_REQUESTED` no longer latches the run. A head with no
+  approval line answers `LATCHED`, naming the reviewer's approval line as the
+  act that unblocks it. `recheck` and `merge` gain `Bash(gh api graphql *)`.
+  ([#463](https://github.com/jitokim/oh-my-graph/issues/463))
+
+### Fixed
+
+- **A Codex `workspace-write` node can run Go builds and tests.** Its sandbox
+  makes everything outside the workspace read-only, so Go's default build cache
+  (`~/.cache/go-build`) and temp dir left `go build` and `go test` failing.
+  Before spawning such a node the engine now creates `.oh-my-graph-go/cache`
+  and `.oh-my-graph-go/tmp` in its working directory, sets GOCACHE and
+  GOTMPDIR there over the operator's own values, and writes a `*` .gitignore
+  so git ignores the directory. The directory is not removed after the run.
+  The cache starts empty in each working
+  directory, so the first build is slower. A node whose directories cannot be
+  created fails naming the path. If any of these paths is a symlink the engine
+  refuses it and fails the node, so a node cannot redirect the engine's writes
+  outside the workspace. Two nodes may prepare the same directory at once.
+  `read-only` and `danger-full-access` Codex
+  nodes and every Claude node are unchanged. A `workspace-write` or `read-only`
+  Codex node still cannot commit; that half of #457 stays open.
+  ([#457](https://github.com/jitokim/oh-my-graph/issues/457))
+
 ## [v0.21.0] - 2026-11-26
 
 **A small release.** A run that leaves its work uncommitted now says so at the
@@ -6432,7 +6525,8 @@ Initial MVP: a graph-native orchestrator that runs each DAG node as a real
   permanently — it would make an `auto` run depend on files the user forgot
   they had.
 
-[Unreleased]: https://github.com/jitokim/oh-my-graph/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/jitokim/oh-my-graph/compare/v0.22.0...HEAD
+[v0.22.0]: https://github.com/jitokim/oh-my-graph/compare/v0.21.0...v0.22.0
 [v0.21.0]: https://github.com/jitokim/oh-my-graph/compare/v0.20.0...v0.21.0
 [v0.20.0]: https://github.com/jitokim/oh-my-graph/compare/v0.19.0...v0.20.0
 [v0.19.0]: https://github.com/jitokim/oh-my-graph/compare/v0.18.0...v0.19.0
