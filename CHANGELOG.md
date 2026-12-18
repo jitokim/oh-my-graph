@@ -24,12 +24,14 @@ tests: before spawning it the engine points GOCACHE and GOTMPDIR at
 `.oh-my-graph-go/cache` and `.oh-my-graph-go/tmp` inside the node's working
 directory, which its sandbox lets it write
 ([#457](https://github.com/jitokim/oh-my-graph/issues/457), cache half).
-`merge-shepherd` no longer depends on CodeRabbit: it merges a PR's head when a
-PR comment carries a `Reviewed-by:` approval line naming that head SHA, every
-check-rollup entry is green and no reviewer other than `coderabbitai` holds an
-open request for changes; `merge` then resolves only CodeRabbit's review
-threads, and holds on anyone else's open conversation instead of resolving it
-([#463](https://github.com/jitokim/oh-my-graph/issues/463)).
+`merge-shepherd` no longer depends on CodeRabbit: the graph merges a PR's head
+when a PR comment carries a `Reviewed-by:` approval line naming that head SHA,
+every check-rollup entry other than CodeRabbit's is green and no reviewer
+other than `coderabbitai` holds an open request for changes. GitHub branch
+protection can still require an approving review; then `merge` answers
+`WITHHELD` rather than use `--admin`. `merge` resolves only CodeRabbit's
+review threads, and holds on anyone else's open conversation instead of
+resolving it ([#463](https://github.com/jitokim/oh-my-graph/issues/463)).
 
 **Open follow-ups.**
 [#457](https://github.com/jitokim/oh-my-graph/issues/457): whether Codex nodes
@@ -79,26 +81,36 @@ on 0.21.0 failed on the read-only `~/.cache/go-build` (run
 ### Changed
 
 - **`merge-shepherd` merges on an approval line, green CI and resolved
-  threads — CodeRabbit is advisory.** A PR now merges on its current head SHA
-  when a PR comment carries a `Reviewed-by:` line in which a 7-40 character
-  hex prefix of the head SHA is followed by one space and the word `approved`
-  (`<sha> not approved` does not count), every check-rollup entry
+  threads — CodeRabbit is advisory.** The graph now merges a PR on its current
+  head SHA when a PR comment carries a `Reviewed-by:` line in which a 7-40
+  character hex prefix of the head SHA is followed by one space and the word
+  `approved` (`<sha> not approved` does not count), every check-rollup entry
   concluded SUCCESS, SKIPPED or NEUTRAL, with CodeRabbit's entries ignored,
   and no reviewer other than `coderabbitai` holds an open request for changes.
-  After the approval gate, `merge` resolves only the open review threads
-  whose first comment's author is `coderabbitai`, names each one (path, url)
-  in its report, and answers `WITHHELD` without merging if listing or
-  resolving fails. The engine never resolves a human's conversation: an
-  unresolved thread anyone else started makes `recheck` answer `UNSETTLED`
-  and `merge` answer `WITHHELD` without resolving anything, each listing it
-  (author, url). A line naming an older SHA does not count. The comment's
-  author is not checked, because every agent posts through one GitHub account.
-  The `triage` node is gone and no node pushes a commit: the chain is now
-  `verify` → `ready-and-wait` → `recheck` → `approve-merge` → `merge`. The
-  graph never waits for CodeRabbit, never posts `@coderabbitai review`, and a
-  CodeRabbit `CHANGES_REQUESTED` no longer latches the run. A head with no
-  approval line answers `LATCHED`, naming the reviewer's approval line as the
-  act that unblocks it. `recheck` and `merge` gain `Bash(gh api graphql *)`.
+  These are what the graph checks. GitHub branch protection can still require
+  an approving review: when `recheck` reports `mergeable: BLOCKED` with
+  `review_decision: REVIEW_REQUIRED`, `merge` refuses `--admin` and answers
+  `WITHHELD`. After the approval gate, `merge` resolves only the open review
+  threads whose first comment's author is `coderabbitai`, names each one
+  (path, url) in its report, and answers `WITHHELD` without merging if
+  listing or resolving fails. The engine never resolves a human's
+  conversation: an unresolved thread anyone else started makes `recheck`
+  answer `UNSETTLED` and `merge` answer `WITHHELD` without resolving
+  anything, each listing it (author, url). A latch comes first, though: if
+  one applies, for example no approval line names the head, `recheck`
+  answers `LATCHED` instead. A line naming an older SHA does not count. The
+  comment's author is not checked, because every agent posts through one
+  GitHub account. The `triage` node is gone and no node pushes a commit: the
+  chain is now `verify` → `ready-and-wait` → `recheck` → `approve-merge` →
+  `merge`. CodeRabbit never decides the verdict, the graph never waits on it
+  alone or posts `@coderabbitai review`, and a CodeRabbit `CHANGES_REQUESTED`
+  no longer latches the run. A CI watch is issued only while another `checks`
+  entry is unfinished, but `gh pr checks --watch` blocks until every rollup
+  entry has finished, CodeRabbit's included. So a watch can run on until
+  CodeRabbit's entry finishes, capped by the 5-minute timeout per watch. A
+  head with no approval line answers `LATCHED`, naming the reviewer's
+  approval line as the act that unblocks it. `recheck` and `merge` gain
+  `Bash(gh api graphql *)`.
   ([#463](https://github.com/jitokim/oh-my-graph/issues/463))
 
 ### Fixed

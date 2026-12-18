@@ -836,24 +836,34 @@ The shipping side of that loop is a graph too: `graphs/merge-shepherd.yaml`
 takes a PR number, verifies its head locally in a throwaway worktree, marks
 it ready, waits for CI, rechecks the head, pauses at a human approval gate,
 resolves the review threads and merges — the operator's by-hand
-PR-shepherding loop, pinned in YAML. A PR merges on its current head SHA when
-four things hold: a PR comment carries an approval line (`Reviewed-by:`,
-then a 7-40 character hex prefix of the head SHA followed by one space and
-the word `approved` — the format is in [CONTRIBUTING](../CONTRIBUTING.md));
-every check-rollup entry concluded SUCCESS, SKIPPED or NEUTRAL; no reviewer
-other than `coderabbitai` holds an open request for changes; and every review
-thread is resolved. `merge` resolves, after the gate, only the
+PR-shepherding loop, pinned in YAML. The graph merges a PR on its current
+head SHA when four things hold: a PR comment carries an approval line
+(`Reviewed-by:`, then a 7-40 character hex prefix of the head SHA followed by
+one space and the word `approved` — the format is in
+[CONTRIBUTING](../CONTRIBUTING.md)); every check-rollup entry other than
+CodeRabbit's concluded SUCCESS, SKIPPED or NEUTRAL; no reviewer other than
+`coderabbitai` holds an open request for changes; and every review thread is
+resolved. These four are what the graph checks. GitHub branch protection can
+still require an approving review: when `recheck` reports `mergeable:
+BLOCKED` with `review_decision: REVIEW_REQUIRED`, `merge` refuses `--admin`
+and answers `WITHHELD`. `merge` resolves, after the gate, only the
 unresolved threads whose first comment's author is `coderabbitai`, naming
 each (path, url) in its report. The engine never resolves a human's
 conversation: the owner comments through the same GitHub account, so an
 unresolved thread anyone else started makes `recheck` answer `UNSETTLED` and
 `merge` answer `WITHHELD` without resolving anything, each listing it
-(author, url). If listing or resolving a thread fails, `merge` answers
-`WITHHELD` and does not merge. The
-approval line's author is not checked, because every agent posts through one
-GitHub account. CodeRabbit is advisory: the graph never waits for it, never
-asks it for a review, ignores its check-rollup entry, and its
-`CHANGES_REQUESTED` latches nothing. No node pushes a commit (#463).
+(author, url). A latch comes first, though: if one applies, for example no
+approval line names the head, `recheck` answers `LATCHED` instead. If
+listing or resolving a thread fails, `merge` answers `WITHHELD` and does not
+merge. The approval line's author is not checked, because every agent posts
+through one GitHub account. CodeRabbit is advisory: it never decides the
+verdict, the graph never waits on it alone, never asks it for a review and
+ignores its check-rollup entries, and its `CHANGES_REQUESTED` latches
+nothing. A CI watch is issued only while another `checks` entry is
+unfinished, but `gh pr checks --watch` blocks until every rollup entry has
+finished, CodeRabbit's included. So a watch can run on until CodeRabbit's
+entry finishes, capped by the 5-minute timeout per watch. No node pushes a
+commit (#463).
 Bot-authored PRs (Dependabot) are out of scope: a bot PR carries no changelog
 fragment, so the `changelog` CI job is red and `ready-and-wait` answers
 `LATCHED`. A bot PR lands by hand instead, after an independent review
