@@ -19,7 +19,9 @@
 # fix it — at most 3 times per session, shared by both steps, after which it
 # lets the session stop and says a human must look.
 #
-# Run it by hand from anywhere:
+# It checks the git repository of the current directory; outside any
+# repository it falls back to $CLAUDE_PROJECT_DIR, then to the repository
+# holding this script. Run it by hand from the repository root:
 #
 #	sh scripts/check.sh </dev/null
 #
@@ -49,7 +51,14 @@ if [ "$permission_mode" = "plan" ]; then
 	exit 0
 fi
 
-if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then
+# Steps 2, 3 and 4 all work on one repository: the one the hook is run in.
+# Claude Code runs Stop hooks with the project directory as cwd, so the cwd's
+# repository comes first. CLAUDE_PROJECT_DIR can be inherited from an outer
+# session and point at a different repository, so it is only a fallback for a
+# cwd outside any repository, followed by the repository holding this script.
+if root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ]; then
+	:
+elif [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then
 	root=$CLAUDE_PROJECT_DIR
 else
 	root=$(cd "$(dirname "$0")/.." && pwd)
