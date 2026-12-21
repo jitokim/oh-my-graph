@@ -1,17 +1,30 @@
 #!/bin/sh
 # check.sh — the Claude Code Stop hook for this repo (.claude/settings.json).
 #
-# When a session tries to stop, this runs the local check (`make local`). On
-# failure it exits 2 with the tail of the output on stderr, which sends Claude
-# back to fix it — at most 3 times per session, after which it lets the session
-# stop and says a human must look. Plan-mode sessions are skipped.
+# When a session tries to stop, this runs, in order:
+#
+#  1. Plan-mode skip: a plan-mode session stops at once.
+#  2. No-work skip: if `git status --porcelain` prints nothing and
+#     `git diff --quiet origin/main...HEAD` exits 0 (clean tree, no commits
+#     ahead of origin/main), the session stops at once. Any other result,
+#     including a missing origin/main, goes on to the checks.
+#  3. Acceptance-lock check: locked files (`*_acceptance_test.go`, anything
+#     under a `testdata/acceptance/` directory) that existed at the merge base
+#     with origin/main and are modified or deleted in the working tree fail the
+#     hook, and step 4 is not run. With no merge base it is skipped with a note.
+#  4. The local check (`make local`).
+#
+# A failure in step 3 or 4 exits 2 with the reason on stderr (the changed
+# locked paths, or the tail of the check output), which sends Claude back to
+# fix it — at most 3 times per session, shared by both steps, after which it
+# lets the session stop and says a human must look.
 #
 # Run it by hand from anywhere:
 #
 #	sh scripts/check.sh </dev/null
 #
 # With no hook JSON on stdin the session is "nosession" and the mode is empty,
-# so the check runs.
+# so the checks run.
 
 set -u
 
@@ -42,6 +55,22 @@ else
 	root=$(cd "$(dirname "$0")/.." && pwd)
 fi
 
+# No-work skip. Sessions and graph nodes that changed nothing (review, summary,
+# verdict) must not pay a `make local` on every stop, but a session that fixed
+# and committed its work still has commits ahead of origin/main and is still
+# checked. Skip only when git status succeeds with no output AND the diff
+# exits exactly 0; a diff exit of 1 (commits ahead) or anything else (no
+# origin/main, no merge base) goes on to the checks.
+status=$(git -C "$root" status --porcelain 2>/dev/null)
+status_rc=$?
+if [ "$status_rc" -eq 0 ] && [ -z "$status" ]; then
+	git -C "$root" diff --quiet origin/main...HEAD >/dev/null 2>&1
+	diff_rc=$?
+	if [ "$diff_rc" -eq 0 ]; then
+		exit 0
+	fi
+fi
+
 # CHECK_CMD is an override for testing this script without a full build.
 check_cmd=${CHECK_CMD:-make local}
 
@@ -51,12 +80,36 @@ count_dir=${TMPDIR:-/tmp}/oh-my-graph-check
 count_file=$count_dir/$sid.count
 
 out=$(mktemp "${TMPDIR:-/tmp}/oh-my-graph-check.XXXXXX") || exit 1
-trap 'rm -f "$out"' EXIT
+locked=$(mktemp "${TMPDIR:-/tmp}/oh-my-graph-check.XXXXXX") || { rm -f "$out"; exit 1; }
+trap 'rm -f "$out" "$locked"' EXIT
 trap 'exit 1' HUP INT TERM
 
-if (cd "$root" && sh -c "$check_cmd") >"$out" 2>&1; then
-	rm -f "$count_file"
-	exit 0
+# Acceptance-lock check. This is a backstop for Bash writes (`sed -i`, `cat >`,
+# `cp`) that the settings deny list on Edit/Write cannot stop. It compares the
+# merge base with origin/main against the working tree, so committed and
+# uncommitted changes both count. --no-renames keeps a renamed locked file
+# visible as a deletion; --diff-filter=MD allows files added since the merge
+# base. Paths stay one per line in a file and are read with `read -r`, so
+# spaces are safe.
+base=$(git -C "$root" merge-base origin/main HEAD 2>/dev/null)
+base_rc=$?
+if [ "$base_rc" -eq 0 ] && [ -n "$base" ]; then
+	if git -C "$root" -c core.quotePath=false diff --name-only --no-renames --diff-filter=MD "$base" -- >"$out" 2>&1; then
+		grep -E '(_acceptance_test\.go$|(^|/)testdata/acceptance/)' "$out" >"$locked"
+	else
+		printf 'note: acceptance-lock check skipped: git diff against the merge base failed.\n' >&2
+	fi
+else
+	printf 'note: acceptance-lock check skipped: no merge base with origin/main.\n' >&2
+fi
+
+# A changed locked file is a failure like a failed check: same counter, same
+# attempt limit, and the check command is not run.
+if [ ! -s "$locked" ]; then
+	if (cd "$root" && sh -c "$check_cmd") >"$out" 2>&1; then
+		rm -f "$count_file"
+		exit 0
+	fi
 fi
 
 count=0
@@ -69,11 +122,22 @@ count=$((count + 1))
 if [ "$count" -le "$MAX_ATTEMPTS" ]; then
 	mkdir -p "$count_dir"
 	printf '%s\n' "$count" >"$count_file"
-	printf 'check failed: `%s` (attempt %s of %s)\n' "$check_cmd" "$count" "$MAX_ATTEMPTS" >&2
-	tail -n 40 "$out" >&2
+	if [ -s "$locked" ]; then
+		printf 'acceptance-lock check failed (attempt %s of %s): acceptance tests are locked and must be restored to their state at the merge base with origin/main. Changed locked paths:\n' "$count" "$MAX_ATTEMPTS" >&2
+		while IFS= read -r path; do
+			printf '  %s\n' "$path" >&2
+		done <"$locked"
+	else
+		printf 'check failed: `%s` (attempt %s of %s)\n' "$check_cmd" "$count" "$MAX_ATTEMPTS" >&2
+		tail -n 40 "$out" >&2
+	fi
 	exit 2
 fi
 
-printf 'check still failing: `%s` — limit of %s attempts reached; stopping so the user can look.\n' "$check_cmd" "$MAX_ATTEMPTS" >&2
+if [ -s "$locked" ]; then
+	printf 'acceptance-lock check still failing — limit of %s attempts reached; stopping so the user can look.\n' "$MAX_ATTEMPTS" >&2
+else
+	printf 'check still failing: `%s` — limit of %s attempts reached; stopping so the user can look.\n' "$check_cmd" "$MAX_ATTEMPTS" >&2
+fi
 rm -f "$count_file"
 exit 0
