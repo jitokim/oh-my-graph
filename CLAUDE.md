@@ -126,3 +126,17 @@ internal/gate/         gate Decision + PauseController/RecordedController (human
 graphs/                shipped example graphs + graphs/fragments/, embedded with //go:embed *.yaml fragments/*.yaml
 docs/adr/              architecture decision records
 ```
+
+## Work habits (Claude Code)
+
+`.claude/settings.json` sets these up for interactive Claude Code sessions in this repo:
+
+- **Acceptance-test lock.** Write the acceptance test FIRST, as `*_acceptance_test.go` or under `testdata/acceptance/`, before the feature work. Claude Code sessions here cannot Edit or Write those files: a human edits them, or the lock is changed in a reviewed PR.
+- **Stop hook.** When a session stops, `scripts/check.sh` runs `make local`. On failure it sends the output tail back to Claude, up to 3 retries per session, then lets the session stop and tells the user to look. It is skipped in plan mode: the oh-my-graph planner runs `claude -p` in plan mode without `--setting-sources`, so it loads this file, edits nothing, and must not pay a multi-minute build per call. `CHECK_CMD` overrides the command (for testing); run by hand with `sh scripts/check.sh </dev/null`.
+- **Deny list.** Reads of `.env` / `.env.*` and the destructive git commands `git reset --hard`, `git clean`, `git restore`.
+- **REVIEW.md** says how to review a change here: correctness, safety and invariant findings in full, nits capped at 5.
+
+Limits — do not read more into these than they give:
+
+- Planned nodes of `oh-my-graph auto` run with `--setting-sources ""` (`coordinator.toolPolicyFor`), so none of this file applies to them; their ceiling is the engine's own grants. `--accept-loaded-user-config` drops that flag, and then it does load. The coordinator's own planner, chat-router and interviewer calls set no `--setting-sources` and do load it (hence the plan-mode skip). Hand-written graphs run with `run` set no `--setting-sources` either, so they load it as the user's own settings do.
+- Deny rules on Edit/Write do not stop a Bash command (`sed -i`, `cat >`, `cp`) from writing a locked file, and Bash prefix rules do not catch every spelling (`git -C dir reset --hard`, `env git clean`, a script that calls git). The lock and deny list stop accidents, not a determined session; review is still the guarantee.
