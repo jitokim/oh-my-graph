@@ -202,6 +202,9 @@ type NodeEvidence struct {
 	// Verification is the engine's own record of the node's
 	// success_check.verify command, as the snapshot holds it (#332); nil for
 	// a node that declares no verify or whose kept attempt never reached it.
+	// A sink whose reply missed result_matches still reached it (#468): its
+	// injected --verify-cmd runs as evidence only, so the record is here
+	// beside a result_matches FAIL.
 	Verification *NodeVerification
 }
 

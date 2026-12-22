@@ -270,7 +270,11 @@ from the marker, which the command could print — and absent when the whole
 output was kept. The record is that of
 the attempt the node's verdict came from, so a retried node shows its final
 attempt. It is absent on a node with no verify, on gates and feedback-loop
-markers, and on a node whose final attempt failed before its verify ran. It
+markers, and on a node whose final attempt failed before its verify ran.
+An `auto` sink whose reply missed `result_matches` is the exception
+([#468](https://github.com/jitokim/oh-my-graph/issues/468)): its
+`--verify-cmd` still runs, as evidence only, so the node is a
+`result_matches` FAIL that carries the build's record. It
 is an **additive optional block and the schema stays 3**; `resume` carries it
 forward unchanged. No event carries it; the feed schema is unchanged.
 

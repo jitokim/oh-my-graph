@@ -2368,6 +2368,23 @@ fixes). Ordering is
 deliberate: the in-memory predicates are free, the verification command is not,
 and a node that crashed should not have a command run against the wreckage.
 
+One exception, and only in `auto` (#468): an injected `--verify-cmd` sink
+whose reply missed `result_matches` still runs its verify, as evidence only.
+Both legs pass `coordinator.InjectedVerifyNodes` into
+`schedule.Options.VerifyOnResultMismatchNodes`. The node still FAILS on
+`result_matches`: same cause, retry token, feedback and judgment handling; a
+passing build never makes it a PASS and a failing one never replaces the
+cause. Only the `verification` record is kept, so `state.json` and the goal
+assessor can tell a broken tree from a picky check node. An invalid pattern,
+an `exit_zero` or a `result_min_bytes` failure still skips the verify. It is
+not engine-wide because a hand-written graph relies on `result_matches`
+gating verify when its verify acts: `graphs/gated-dev.yaml`'s review verify
+writes the approval ref `refs/omg-approved/...` and must never run for a
+FINDINGS review, `graphs/self-dev.yaml`'s `review-verdict` relies on a
+FINDINGS reply never reaching verify, and merge-shepherd's verifies act too.
+A `--verify-cmd` is the user's own build command, attached by trusted code,
+and has no such role. A `run` of a hand-written graph passes an empty set.
+
 **Who runs it — a second exec seam, not the NodeRunner.** A verification command
 is not a claude invocation, so it does not belong behind `NodeRunner` (that
 interface exists so `FakeRunner` can stand in for claude; teaching it to also
@@ -2713,7 +2730,10 @@ incompatible snapshot is refused rather than misread:
   node carries its final attempt's record. It is absent on a node with no
   verify, on a gate or a feedback-loop marker, and on a node whose kept
   attempt never reached its verify (an earlier predicate failed, or the
-  spawn did), because a record there would claim a command ran. Additive and
+  spawn did), because a record there would claim a command ran. The one
+  exception is an `auto` sink whose reply missed `result_matches` (#468): its
+  injected `--verify-cmd` still ran, as evidence only, so its FAIL carries
+  the record. Additive and
   optional: a run without a verify writes byte-identical `state.json`, and the
   schema stays at 3. `resume` and `--retry-failed` copy whole node records into
   the new snapshot, so an earlier leg's record is carried forward unchanged.

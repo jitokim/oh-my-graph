@@ -291,7 +291,10 @@ oh-my-graph auto "fix the failing spec" --verify-cmd './gradlew build'
 ```
 
 The engine runs that at every sink node, one at a time, after the node's own
-subprocess — and a sink that fails it fails the run. Your nodes are granted
+subprocess — and a sink that fails it fails the run. It runs even when the
+sink's reply missed its `result_matches`, so `state.json` (and the goal
+assessor) still learns whether the tree builds; the sink fails on the reply
+either way, and a passing build never turns it into a PASS. Your nodes are granted
 nothing by it: the command is yours, the engine runs it on its own verify seam,
 and it judges the exit code itself. `--verify-timeout` bounds one execution (10
 minutes by default, which is also the ceiling — not the 2-minute default a
