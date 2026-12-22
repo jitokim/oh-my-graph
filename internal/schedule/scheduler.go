@@ -370,6 +370,33 @@ type Options struct {
 	// sound (every sink must pass, and the last check to start ran after every
 	// subprocess); a particular node's check result is best-effort.
 	SerializedVerifyNodes map[string]bool
+	// VerifyOnResultMismatchNodes is the set of node ids whose
+	// success_check.verify still runs when the reply missed result_matches
+	// (#468). nil (the zero value) is today's behaviour — cheapest predicates
+	// first, and a node that failed one never reaches its verify.
+	//
+	// It exists for the same injected evidence command SerializedVerifyNodes
+	// does, and coordinator.InjectedVerifyNodes fills it on both legs of an
+	// auto run. Without it a planned sink whose check reply was picky left no
+	// build evidence in state.json, and the goal assessor could not tell a
+	// broken tree from a strict reviewer.
+	//
+	// The run here is EVIDENCE ONLY. The node still fails on result_matches:
+	// its cause, retry token, feedback payload and judgment are the
+	// result_matches *NodeCheckError's, whatever the command did. A passing
+	// verify never turns the node into a PASS, and a failing or broken one
+	// never replaces the cause. Only the VerificationRecord is kept. Only a
+	// reply that did not match counts — an invalid pattern, an exit_zero or a
+	// result_min_bytes failure still skips the verify.
+	//
+	// It is not engine-wide because hand-written graphs rely on result_matches
+	// gating verify: their verify commands have side effects.
+	// graphs/gated-dev.yaml's review verify writes the approval ref
+	// refs/omg-approved/... and must never run for a FINDINGS review;
+	// graphs/self-dev.yaml's review-verdict relies on a FINDINGS reply never
+	// reaching verify; merge-shepherd's verifies act too. A --verify-cmd is the
+	// user's own build command, attached by trusted code, and has no such role.
+	VerifyOnResultMismatchNodes map[string]bool
 	// NodeRounds seeds each node's current feedback round for a resumed leg
 	// (ADR 0010): the resume path derives it from a declarer's non-terminal
 	// marker record (round k → every body node resumes at round k), so the
@@ -441,6 +468,10 @@ type Scheduler struct {
 	// serializedVerify is the set of node ids whose verifications are mutually
 	// exclusive run-wide — see Options.SerializedVerifyNodes.
 	serializedVerify map[string]bool
+	// verifyOnResultMismatch is the set of node ids whose verify still runs,
+	// as evidence only, on a result_matches miss — see
+	// Options.VerifyOnResultMismatchNodes.
+	verifyOnResultMismatch map[string]bool
 	// verifyMu is that mutual exclusion. It is held ONLY across a member's
 	// verify.Verifier call, never across a node's subprocess or a snapshot
 	// write, so a serialized check cannot stall anything but another
@@ -516,30 +547,31 @@ func NewScheduler(nodeRunner runner.NodeRunner, opts Options) *Scheduler {
 		permissionMode = DefaultPermissionMode
 	}
 	return &Scheduler{
-		runner:                nodeRunner,
-		continueOnFail:        opts.ContinueOnFail,
-		defaultPermissionMode: permissionMode,
-		concurrency:           opts.Concurrency,
-		gate:                  gateController,
-		verifier:              verifier,
-		worktrees:             worktrees,
-		progress:              progressWriter,
-		recorder:              recorder,
-		events:                eventSink,
-		toolPolicies:          opts.ToolPolicies,
-		model:                 opts.Model,
-		conventions:           opts.Conventions,
-		completedNodes:        opts.CompletedNodes,
-		settledNodes:          opts.SettledNodes,
-		nodeRounds:            opts.NodeRounds,
-		opening:               opts.OpeningAccounting,
-		engine:                opts.Engine,
-		serializedVerify:      opts.SerializedVerifyNodes,
-		heartbeat:             heartbeatInterval,
-		newTicker:             newTicker,
-		now:                   now,
-		heartbeats:            map[string]*heartbeat{},
-		reportedCosts:         carriedReportedCosts(opts.CarriedRecords),
+		runner:                 nodeRunner,
+		continueOnFail:         opts.ContinueOnFail,
+		defaultPermissionMode:  permissionMode,
+		concurrency:            opts.Concurrency,
+		gate:                   gateController,
+		verifier:               verifier,
+		worktrees:              worktrees,
+		progress:               progressWriter,
+		recorder:               recorder,
+		events:                 eventSink,
+		toolPolicies:           opts.ToolPolicies,
+		model:                  opts.Model,
+		conventions:            opts.Conventions,
+		completedNodes:         opts.CompletedNodes,
+		settledNodes:           opts.SettledNodes,
+		nodeRounds:             opts.NodeRounds,
+		opening:                opts.OpeningAccounting,
+		engine:                 opts.Engine,
+		serializedVerify:       opts.SerializedVerifyNodes,
+		verifyOnResultMismatch: opts.VerifyOnResultMismatchNodes,
+		heartbeat:              heartbeatInterval,
+		newTicker:              newTicker,
+		now:                    now,
+		heartbeats:             map[string]*heartbeat{},
+		reportedCosts:          carriedReportedCosts(opts.CarriedRecords),
 	}
 }
 
@@ -1048,8 +1080,15 @@ func (s *Scheduler) runNode(ctx context.Context, node graph.Node, h *handoff.Han
 			// A node that already failed one of them never pays for a command
 			// run against the wreckage.
 			verdictErr = evaluateSuccessCheck(node, outcome)
-			if verdictErr == nil {
+			switch {
+			case verdictErr == nil:
 				verification, verdictErr = s.verifyEvidence(ctx, node, h, invocation.Cwd)
+			case s.verifyOnResultMismatch[node.ID] && isResultMatchesMiss(node, verdictErr):
+				// The one exception (#468): an injected evidence command still
+				// runs for the record, and its verdict is dropped — the node
+				// fails on result_matches whatever the build said. See
+				// Options.VerifyOnResultMismatchNodes.
+				verification, _ = s.verifyEvidence(ctx, node, h, invocation.Cwd)
 			}
 		}
 		if verdictErr == nil {
@@ -1966,6 +2005,21 @@ func evaluateSuccessCheck(node graph.Node, outcome runner.NodeOutcome) error {
 		}
 	}
 	return nil
+}
+
+// isResultMatchesMiss reports whether err is evaluateSuccessCheck's
+// result_matches failure for a reply that did not match, as opposed to one for
+// a pattern that does not compile. The *NodeCheckError carries the same
+// predicate for both, so the pattern itself is what tells them apart:
+// evaluateSuccessCheck compiles it before matching, so a result_matches
+// failure whose pattern compiles can only be a miss.
+func isResultMatchesMiss(node graph.Node, err error) bool {
+	var checkErr *NodeCheckError
+	if !asErr(err, &checkErr) || checkErr.Predicate != "result_matches" {
+		return false
+	}
+	_, compileErr := regexp.Compile(node.SuccessCheck.ResultMatches)
+	return compileErr == nil
 }
 
 // exitDetail is the exit_zero failure detail: the exit code, plus the WHY when

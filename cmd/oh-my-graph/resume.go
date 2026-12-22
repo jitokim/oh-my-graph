@@ -897,6 +897,9 @@ func continueRun(flags *resumeFlags, snap runstate.Snapshot, records map[string]
 		// half-written output, and neither result then describes the tree the
 		// user has. Nil unless this invocation supplied a command.
 		SerializedVerifyNodes: serializedVerify,
+		// And they still run, as evidence only, on a result_matches miss, as a
+		// fresh leg's do (#468). Nil unless this invocation supplied a command.
+		VerifyOnResultMismatchNodes: serializedVerify,
 		// The decided gate's record carries the description its decider was
 		// shown (#346); every other record is written exactly as before. A
 		// leg that pauses again stores the new gate's shown description (#348).

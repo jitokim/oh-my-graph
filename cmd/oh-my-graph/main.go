@@ -1288,6 +1288,11 @@ func executeGraph(ctx context.Context, runID string, g *graph.Graph, nodeRunner 
 		Model:                 flags.plannedModel,
 		Conventions:           conventionsPrefix(flags.conventions),
 		SerializedVerifyNodes: serializedVerify,
+		// The same injected checks still run, as evidence only, when a sink's
+		// reply missed result_matches (#468), so state.json holds the build
+		// result the goal assessor reads. Nil for a hand-written graph, whose
+		// own verify keeps being gated by result_matches.
+		VerifyOnResultMismatchNodes: serializedVerify,
 		// A gate pause also stores the gate's shown description (#348).
 		Recorder:  describePauses(recorder, g, h),
 		EventSink: hold,
