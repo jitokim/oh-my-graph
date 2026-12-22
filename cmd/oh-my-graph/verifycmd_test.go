@@ -16,6 +16,7 @@ import (
 	"github.com/jitokim/oh-my-graph/internal/browser"
 	"github.com/jitokim/oh-my-graph/internal/coordinator"
 	"github.com/jitokim/oh-my-graph/internal/runner"
+	"github.com/jitokim/oh-my-graph/internal/runstate"
 	"github.com/jitokim/oh-my-graph/internal/schedule"
 )
 
@@ -767,5 +768,73 @@ func TestSavedSpec_IsStillValidJSON(t *testing.T) {
 	})
 	if !json.Valid([]byte(savedSpec(t, solePlanDir(t)))) {
 		t.Error("the verify-attached spec is not valid JSON, so `run graph.json` would fail on it")
+	}
+}
+
+// mismatchSpec is cycleSpec with a check on its sink's reply: `work` passes only
+// on a reply starting PASS, so a FINDINGS reply fails it on result_matches.
+const mismatchSpec = `{"name":"cycle-work","version":"1","nodes":[` +
+	`{"id":"work","prompt":"work","allowed_tools":["Read"],` +
+	`"success_check":{"exit_zero":true,"result_matches":"^PASS"}}]}`
+
+// sinkVerification is the verification record the run's snapshot holds for its
+// `work` sink, after asserting the sink FAILED.
+func sinkVerification(t *testing.T, runID string) *runstate.VerificationRecord {
+	t.Helper()
+	snap, err := runstate.Load(filepath.Join(runDirFor(runID), runstate.SnapshotFileName))
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	rec, ok := snap.Nodes["work"]
+	if !ok || rec.Verdict != runstate.VerdictFail {
+		t.Fatalf("work = %+v (recorded %v), want a FAIL", rec, ok)
+	}
+	return rec.Verification
+}
+
+// TestAutoAndResume_SinkMissingResultMatchesStillRecordsBuildEvidence is #468
+// through both legs' wiring: a sink whose reply missed result_matches still
+// runs the --verify-cmd, and its record lands in state.json, on the fresh leg
+// (executeGraph) and on a resumed one (executeResume). The sink still FAILS —
+// the build passing is evidence, not a verdict.
+func TestAutoAndResume_SinkMissingResultMatchesStillRecordsBuildEvidence(t *testing.T) {
+	isolateRunHome(t)
+	first := writeMarkingVerifyScript(t, "first", 0)
+	findings := runner.NodeOutcome{SessionID: "s-work", Result: "FINDINGS: nit", ExitCode: 0, TotalCostUSD: 0.50}
+	fake := newCycleFake(map[string]runner.NodeOutcome{
+		"plan-1": {Result: mismatchSpec, TotalCostUSD: 0.10},
+		"work-1": findings, "work-2": findings, "work-3": findings,
+	})
+
+	var runErr error
+	captureStdout(t, func() {
+		runErr = runAutoWith([]string{"add a README section", "--verify-cmd", first.script,
+			"--no-agent-mapping", "--no-skill-mapping"}, fake, browser.NewFakeOpener(), os.Stdout)
+	})
+	if runErr == nil {
+		t.Fatal("a sink whose reply missed result_matches must fail the run, whatever the build said")
+	}
+	if !first.ran() {
+		t.Error("the fresh leg never ran --verify-cmd for a sink that missed result_matches")
+	}
+	runID := soleRunID(t)
+	if v := sinkVerification(t, runID); v == nil || v.Status != runstate.VerificationPassed {
+		t.Errorf("fresh leg: work's verification = %+v, want the passed build recorded", v)
+	}
+
+	second := writeMarkingVerifyScript(t, "second", 1)
+	var resumeErr error
+	captureStdout(t, func() {
+		resumeErr = executeResume(parseResumeFlags(t,
+			[]string{runID, "--retry-failed", "--verify-cmd", second.script}), fake, nil)
+	})
+	if resumeErr == nil {
+		t.Fatal("the resumed sink missed result_matches again and must fail")
+	}
+	if !second.ran() {
+		t.Error("the resumed leg never ran --verify-cmd for a sink that missed result_matches")
+	}
+	if v := sinkVerification(t, runID); v == nil || v.Status != runstate.VerificationFailed {
+		t.Errorf("resumed leg: work's verification = %+v, want the failed build recorded", v)
 	}
 }
