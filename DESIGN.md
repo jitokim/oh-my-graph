@@ -308,14 +308,18 @@ The boundary covers loopback too: a `workspace-write` node cannot bind
 local server fails inside it, and under Codex the planner is told to leave
 such tests to `--verify-cmd`, which runs on the host (#316). The paragraph
 has two spellings, picked by whether the run has a `--verify-cmd`
-(`codexRuntimeSuffix`): with one, server tests go there, no node runs them,
-and a done-list command that runs them is met only when it is the verify
-command itself; without one, none is. A done-list command that runs them and
-is not the verify command is one no planned node can run, even where a
-planned Bash pattern covers it, so the final check node does not run it: it
-replies FAIL with the `unrunnableDoneItemMarker` line of the done-list rule,
-which stops the goal loop, and tells the user to re-run with that command as
-`--verify-cmd` — never a PASS over it.
+(`codexRuntimeSuffix`). With one, server tests go there and no node runs
+them; a done-list command that runs them is run by no planned node either,
+the final check node included, even where a planned Bash pattern covers it.
+It is left to the verify command: the final check does not FAIL for it and
+its reply names it as left there, since the engine runs `--verify-cmd` at the
+sink and a failure there fails the node. That is the single Codex exception
+to `doneListCommandRule` (below), which otherwise never lets a different
+command satisfy a done item. Without one, such a done-list command is one no
+planned node can run, so the final check node does not run it: it replies
+FAIL with the `unrunnableDoneItemMarker` line of the done-list rule, which
+stops the goal loop, and tells the user to re-run with `--verify-cmd` —
+never a PASS over it.
 
 Two remedies exist, both per node rather than per run, and both are the user's
 call rather than something oh-my-graph selects: `permission_mode:
@@ -3606,7 +3610,10 @@ needs it too), rendered into the prompt, and the goal loop reads those lines
 — from the failed node's reply file, `failed/<node-id>.out`, since a FAIL
 registers no artifact — to stop (below, "Goal cycles"). A different command that checks the same thing — a stand-in, a
 re-implementation, a test covering the same rule — never satisfies a done item:
-the item names a command, and only that command running counts. That half is
+the item names a command, and only that command running counts. The one
+exception is Codex's with-`--verify-cmd` server-test paragraph (#316, above),
+where the verify command stands in for a done-list command that runs server
+tests. That half is
 one string, `doneListCommandRule`, shared verbatim with the without-command
 paragraph (`finalCheckWithoutVerifyCommand`, #399), where there is no engine run
 to defer to. The match is exact text on purpose: a
