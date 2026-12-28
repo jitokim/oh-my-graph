@@ -306,7 +306,13 @@ disclosure names positions rather than a list of "graphs that publish".
 The boundary covers loopback too: a `workspace-write` node cannot bind
 127.0.0.1 (measured 2026-12-28, codex-cli 0.171.0), so a test that starts a
 local server fails inside it, and under Codex the planner is told to leave
-such tests to `--verify-cmd`, which runs on the host (#316).
+such tests to `--verify-cmd`, which runs on the host (#316). The paragraph
+has two spellings, picked by whether the run has a `--verify-cmd`
+(`codexRuntimeSuffix`): with one, server tests go there and no node runs
+them; without one, a done-list command that runs them is one no planned node
+can run, so the final check node replies FAIL with the
+`unrunnableDoneItemMarker` line of the done-list rule, which stops the goal
+loop, and tells the user to re-run with `--verify-cmd` — never a PASS over it.
 
 Two remedies exist, both per node rather than per run, and both are the user's
 call rather than something oh-my-graph selects: `permission_mode:

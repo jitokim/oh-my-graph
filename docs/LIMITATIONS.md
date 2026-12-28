@@ -342,11 +342,13 @@ has no open issue behind it.
   In run `20261228-000714.768321859-1` the planner gave a Codex check node
   `go test -count=1 ./internal/serve`, and that node replied FAIL because it
   could not listen on a local TCP port. The run's `--verify-cmd 'make local'`
-  runs on the host, outside the sandbox, and passed. Under Codex the planner
-  is now told to plan no node that runs such tests, or a whole suite that
-  contains them, and to leave them to `--verify-cmd`. With no `--verify-cmd`,
-  the final check node is told to say they were not run. Nothing validates
-  this. Lifting the limit (`sandbox_workspace_write.network_access`) is an
+  runs on the host, outside the sandbox, and passed. Under Codex with a
+  `--verify-cmd`, the planner is now told that server tests go to it: no node
+  runs them, or a whole suite that contains them. With no `--verify-cmd`, a
+  done-list command that runs server tests cannot pass in the sandbox, so the
+  final check node is told not to run it and to reply FAIL with the
+  `UNRUNNABLE: <command>` line, which stops the goal loop, and to tell you to
+  re-run with `--verify-cmd`. Nothing validates this. Lifting the limit (`sandbox_workspace_write.network_access`) is an
   open security design question in
   [#316](https://github.com/jitokim/oh-my-graph/issues/316); this limitation
   is unchanged.
