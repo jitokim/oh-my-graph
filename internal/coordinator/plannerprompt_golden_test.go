@@ -228,27 +228,50 @@ func TestPlannerPromptCodexNoCommit(t *testing.T) {
 	}
 }
 
-// #316: the no-server-tests paragraph reaches the first attempt, its repair
-// and a continuation exactly once each, right after the no-commit paragraph
-// and before the continuation section; without the option it reaches none.
-func TestPlannerPromptCodexNoServerTests(t *testing.T) {
-	first, repair, continuation := plannerPrompts(t, WithCodexRuntime())
-	for name, call := range map[string]runner.NodeInvocation{"first": first, "repair": repair, "continuation": continuation} {
-		if n := strings.Count(call.Prompt, plannerCodexNoServerTestsSentence); n != 1 {
-			t.Errorf("%s prompt carries the no-server-tests paragraph %d times, want 1", name, n)
+// #316: the same prompt with a --verify-cmd too, so the server-test spelling
+// that leaves such tests to --verify-cmd is a reviewed golden diff; the
+// first-codex golden carries the spelling for a run without one.
+func TestPlannerPromptGoldens_CodexRuntimeVerifyCommand(t *testing.T) {
+	first, _, _ := plannerPrompts(t, WithCodexRuntime(), WithVerifyCommand(VerifyCommand{Command: goldenVerifyCommand}))
+	checkPlannerGolden(t, "first-codex-verify-cmd", first.Prompt)
+}
+
+// #316: exactly one server-test spelling reaches the first attempt, its
+// repair and a continuation, right after the no-commit paragraph and before
+// the continuation section, and it is the one for whether the run has a
+// --verify-cmd; without the option neither reaches any of them.
+func TestPlannerPromptCodexServerTests(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		opts      []Option
+		want, not string
+	}{
+		{"no verify-cmd", nil, plannerCodexServerTestsNoVerifyCmdSentence, plannerCodexServerTestsVerifyCmdSentence},
+		{"verify-cmd", []Option{WithVerifyCommand(VerifyCommand{Command: goldenVerifyCommand})}, plannerCodexServerTestsVerifyCmdSentence, plannerCodexServerTestsNoVerifyCmdSentence},
+	} {
+		first, repair, continuation := plannerPrompts(t, append([]Option{WithCodexRuntime()}, tc.opts...)...)
+		for name, call := range map[string]runner.NodeInvocation{"first": first, "repair": repair, "continuation": continuation} {
+			if n := strings.Count(call.Prompt, tc.want); n != 1 {
+				t.Errorf("%s, %s prompt carries its server-test paragraph %d times, want 1", tc.name, name, n)
+			}
+			if strings.Contains(call.Prompt, tc.not) {
+				t.Errorf("%s, %s prompt carries the other server-test paragraph", tc.name, name)
+			}
+			if !strings.Contains(call.Prompt, plannerCodexNoCommitSentence+tc.want) {
+				t.Errorf("%s, %s prompt does not put the server-test paragraph right after the no-commit one", tc.name, name)
+			}
 		}
-		if !strings.Contains(call.Prompt, plannerCodexNoCommitSentence+plannerCodexNoServerTestsSentence) {
-			t.Errorf("%s prompt does not put the no-server-tests paragraph right after the no-commit one", name)
+		if s, c := strings.Index(continuation.Prompt, tc.want), strings.Index(continuation.Prompt, goldenRemaining); s < 0 || c < 0 || s > c {
+			t.Errorf("%s, continuation: paragraph at %d, remaining at %d; want the paragraph before the continuation section", tc.name, s, c)
 		}
-	}
-	if s, c := strings.Index(continuation.Prompt, plannerCodexNoServerTestsSentence), strings.Index(continuation.Prompt, goldenRemaining); s < 0 || c < 0 || s > c {
-		t.Errorf("continuation: paragraph at %d, remaining at %d; want the paragraph before the continuation section", s, c)
 	}
 
-	first, repair, continuation = plannerPrompts(t)
-	for name, call := range map[string]runner.NodeInvocation{"first": first, "repair": repair, "continuation": continuation} {
-		if strings.Contains(call.Prompt, plannerCodexNoServerTestsSentence) || strings.Contains(call.Prompt, "loopback") {
-			t.Errorf("%s prompt carries the no-server-tests paragraph without the option", name)
+	for _, opts := range [][]Option{nil, {WithVerifyCommand(VerifyCommand{Command: goldenVerifyCommand})}} {
+		first, repair, continuation := plannerPrompts(t, opts...)
+		for name, call := range map[string]runner.NodeInvocation{"first": first, "repair": repair, "continuation": continuation} {
+			if strings.Contains(call.Prompt, plannerCodexServerTestsVerifyCmdSentence) || strings.Contains(call.Prompt, plannerCodexServerTestsNoVerifyCmdSentence) || strings.Contains(call.Prompt, "loopback") {
+				t.Errorf("%s prompt carries a server-test paragraph without the option", name)
+			}
 		}
 	}
 }
