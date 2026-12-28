@@ -329,5 +329,5 @@ is left to --verify-cmd: the final check does not run it, and its reply
 names it as left to the verify command; this is the one case where the
 verify command stands in for a done-list command, because the engine runs
 it at this sink and a failure there fails the node. The final check does
-not FAIL for such a command: the engine's --verify-cmd run at the sinks is
-its build evidence.
+not FAIL for such a command, and its reply carries no unrunnable line for
+it: the engine's --verify-cmd run at the sinks is its build evidence.

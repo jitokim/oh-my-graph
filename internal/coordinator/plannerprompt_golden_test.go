@@ -299,7 +299,7 @@ func TestPlannerPromptCodexServerTestsNeverPassUnrun(t *testing.T) {
 		"names it as left to the verify command; this is the one case where the\n" +
 		"verify command stands in for a done-list command, because the engine runs\n" +
 		"it at this sink and a failure there fails the node."
-	for _, want := range []string{exception, "the FINAL check node included, even where a planned Bash pattern covers it", "does not FAIL for such a command"} {
+	for _, want := range []string{exception, "the FINAL check node included, even where a planned Bash pattern covers it", "does not FAIL for such a command, and its reply carries no unrunnable line for it"} {
 		if !strings.Contains(flat(plannerCodexServerTestsVerifyCmdSentence), flat(want)) {
 			t.Errorf("verify-cmd paragraph lacks %q", want)
 		}
