@@ -4298,6 +4298,11 @@ the ids, and the plan screen prints one line per node
 result_min_bytes (a planned check is never weaker than the exit code)`. A
 hand-written graph is never rewritten; its `result_matches` or
 `result_min_bytes` without `exit_zero` stays a lint advisory.
+A planned node whose prompt names both bare words `PASS` and `FAIL` but whose
+`success_check` declares no `result_matches` is refused
+(`validatePlannedNodeVerdictPin`, #470), since nothing would read its FAIL
+reply, and the refusal asks the one repair for `exit_zero: true` beside the
+whole-reply pin, or a prefix verdict for a node that keeps a report.
 
 The general rule, because this class of hole recurs every time the schema grows:
 **every field on `graph.Node` must have an explicit disposition in
