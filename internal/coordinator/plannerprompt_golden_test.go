@@ -275,3 +275,29 @@ func TestPlannerPromptCodexServerTests(t *testing.T) {
 		}
 	}
 }
+
+// #316: neither server-test spelling lets a final check PASS over a done-list
+// command that runs server tests and nothing ran. Both send it to the
+// unrunnableDoneItemMarker line RunGoal stops on, and the --verify-cmd one
+// says such a command is met only when it is the verify command itself, so
+// the done-list rule's "runs that command once" for a covered command (the
+// #316 run's own `go test ./internal/serve` beside `--verify-cmd 'make local'`)
+// does not send the check node into the sandbox to FAIL on the environment.
+func TestPlannerPromptCodexServerTestsNeverPassUnrun(t *testing.T) {
+	line := "\n    " + unrunnableDoneItemMarker + " <the command as the goal wrote it>\n"
+	for name, paragraph := range map[string]string{
+		"verify-cmd":    plannerCodexServerTestsVerifyCmdSentence,
+		"no verify-cmd": plannerCodexServerTestsNoVerifyCmdSentence,
+	} {
+		for _, want := range []string{line, "FINAL check node does not run", "replies FAIL", "Never\na PASS over such a command", "--verify-cmd"} {
+			if !strings.Contains(strings.ReplaceAll(paragraph, "\n", " "), strings.ReplaceAll(want, "\n", " ")) {
+				t.Errorf("%s paragraph lacks %q", name, want)
+			}
+		}
+	}
+	for _, want := range []string{"satisfied only when it IS the\nverify command", "even where a planned Bash pattern covers it"} {
+		if !strings.Contains(strings.ReplaceAll(plannerCodexServerTestsVerifyCmdSentence, "\n", " "), strings.ReplaceAll(want, "\n", " ")) {
+			t.Errorf("verify-cmd paragraph lacks %q", want)
+		}
+	}
+}

@@ -321,4 +321,14 @@ The Codex sandbox also denies network access inside a node, loopback binds
 on 127.0.0.1 included, so a server test (a test that starts a local server
 or listens on a port) fails in any planned node. Server tests are left to
 --verify-cmd, which the engine runs outside the sandbox at the sinks: no
-planned node runs them, nor a whole test suite that contains them.
+planned node runs them, nor a whole test suite that contains them. A
+done-list command that runs server tests is satisfied only when it IS the
+verify command shown above, character for character. If it is not, it
+cannot pass inside the Codex sandbox, so the FINAL check node does not run
+it, even where a planned Bash pattern covers it: under the done-list rule
+above it replies FAIL with one line per such command, in exactly this
+form:
+    UNRUNNABLE: <the command as the goal wrote it>
+The engine then stops the goal loop. The reply also tells the user to
+re-run with that command as --verify-cmd. Never a PASS over such a
+command.
