@@ -308,11 +308,14 @@ The boundary covers loopback too: a `workspace-write` node cannot bind
 local server fails inside it, and under Codex the planner is told to leave
 such tests to `--verify-cmd`, which runs on the host (#316). The paragraph
 has two spellings, picked by whether the run has a `--verify-cmd`
-(`codexRuntimeSuffix`): with one, server tests go there and no node runs
-them; without one, a done-list command that runs them is one no planned node
-can run, so the final check node replies FAIL with the
-`unrunnableDoneItemMarker` line of the done-list rule, which stops the goal
-loop, and tells the user to re-run with `--verify-cmd` — never a PASS over it.
+(`codexRuntimeSuffix`): with one, server tests go there, no node runs them,
+and a done-list command that runs them is met only when it is the verify
+command itself; without one, none is. A done-list command that runs them and
+is not the verify command is one no planned node can run, even where a
+planned Bash pattern covers it, so the final check node does not run it: it
+replies FAIL with the `unrunnableDoneItemMarker` line of the done-list rule,
+which stops the goal loop, and tells the user to re-run with that command as
+`--verify-cmd` — never a PASS over it.
 
 Two remedies exist, both per node rather than per run, and both are the user's
 call rather than something oh-my-graph selects: `permission_mode:

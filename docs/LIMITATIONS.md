@@ -344,12 +344,14 @@ has no open issue behind it.
   could not listen on a local TCP port. The run's `--verify-cmd 'make local'`
   runs on the host, outside the sandbox, and passed. Under Codex with a
   `--verify-cmd`, the planner is now told that server tests go to it: no node
-  runs them, or a whole suite that contains them. With no `--verify-cmd`, a
-  done-list command that runs server tests cannot pass in the sandbox, so the
-  final check node is told not to run it and to reply FAIL with the
-  `UNRUNNABLE: <command>` line, which stops the goal loop, and to tell you to
-  re-run with `--verify-cmd`. Nothing validates this. Lifting the limit (`sandbox_workspace_write.network_access`) is an
-  open security design question in
+  runs them, or a whole suite that contains them, and a done-list command
+  that runs them is met only when it is the verify command itself. Any other
+  such done-list command cannot pass in the sandbox, with or without a
+  `--verify-cmd`, so the final check node is told not to run it and to reply
+  FAIL with the `UNRUNNABLE: <command>` line, which stops the goal loop, and
+  to tell you to re-run with that command as `--verify-cmd`. Nothing
+  validates this. Lifting the limit (`sandbox_workspace_write.network_access`)
+  is an open security design question in
   [#316](https://github.com/jitokim/oh-my-graph/issues/316); this limitation
   is unchanged.
 - **Model inheritance is Claude-only.** Under `--runtime codex`, a planned node
