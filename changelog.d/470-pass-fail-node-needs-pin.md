@@ -10,6 +10,10 @@
   `success_check` counts). The refusal goes back to the planner in the existing
   single repair round, asking for `"exit_zero": true` beside the whole-reply
   pin, or a prefix verdict for a node that must keep a report. A node that
-  already declares `result_matches`, a node citing a reusable shape (every
-  shipped one already carries its pin), and a hand-written graph under `run`
-  are unchanged. ([#470](https://github.com/jitokim/oh-my-graph/issues/470))
+  already declares `result_matches`, a node citing a shipped reusable shape
+  (every shipped one already carries its pin), and a hand-written graph under
+  `run` are unchanged. A user's own fragment under `<graph dir>/fragments/`
+  whose node asks for PASS/FAIL without `result_matches` is now skipped from
+  the reuse catalog with reason `planner-refused field`, the same skip any
+  planner-refused field already gets.
+  ([#470](https://github.com/jitokim/oh-my-graph/issues/470))

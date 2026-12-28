@@ -460,6 +460,35 @@ func TestReuseCatalog_EveryPlannerRefusedFieldKeepsAFragmentOffTheMenu(t *testin
 	}
 }
 
+// TestReuseCatalog_UserVerdictFragmentNeedsItsPin (#470): admission judges a
+// fragment's node with plannedNodeRefusals, so validatePlannedNodeVerdictPin
+// reaches a user's own shape too, not only the planner's nodes. A planted
+// fragment whose prompt asks for PASS or FAIL with no result_matches is skipped
+// as a planner-refused field; the same fragment carrying exit_zero beside the
+// whole-reply pin is offered.
+func TestReuseCatalog_UserVerdictFragmentNeedsItsPin(t *testing.T) {
+	verdict := func(name, successCheck string) string {
+		body := strings.Replace(admissibleFragment(name),
+			"report. Start with DONE.", "reply PASS if it holds, otherwise FAIL.", 1)
+		return strings.Replace(body,
+			"success_check: { exit_zero: true, result_matches: '^DONE' }", successCheck, 1)
+	}
+	unpinned := verdict("unpinned", "success_check: { exit_zero: true }")
+	pinned := verdict("pinned", "success_check: { exit_zero: true, result_matches: '"+plannedVerdictPattern+"' }")
+	if !strings.Contains(unpinned, "FAIL") || strings.Contains(unpinned, "result_matches") {
+		t.Fatalf("the unpinned fragment did not take the verdict prompt without a pin:\n%s", unpinned)
+	}
+
+	catalog := scanPlanted(t, map[string]string{"unpinned": unpinned, "pinned": pinned})
+	if got := offeredIDs(catalog); !reflect.DeepEqual(got, []string{"pinned"}) {
+		t.Fatalf("offered %v, want only the pinned fragment; skipped: %+v", got, catalog.Skipped)
+	}
+	skip := skipsBySource(catalog)["unpinned"]
+	if skip.Reason != ReuseSkipPlannerRefused || !strings.Contains(skip.Detail, "asks for PASS or FAIL with no result_matches") {
+		t.Errorf("skipped for %q (%s), want %q naming the missing verdict pin", skip.Reason, skip.Detail, ReuseSkipPlannerRefused)
+	}
+}
+
 // TestReuseSummary_IsOneShortCleanLine pins the summary rules (#338): any
 // multi-line or overlong description becomes one line of at most 200 bytes,
 // cut on a UTF-8 boundary, with control and format characters removed.
