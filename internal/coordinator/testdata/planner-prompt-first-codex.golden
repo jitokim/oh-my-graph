@@ -300,3 +300,11 @@ This run's nodes run under the Codex runtime, whose sandbox keeps .git
 read-only, so no planned node can commit: plan no commit step and tell no
 node to commit, stage or amend. Changes stay in the working tree for the
 operator, and the end-of-run 'working tree:' line reports them.
+
+The Codex sandbox also denies network access inside a node, loopback binds
+on 127.0.0.1 included, so a test that starts a local server or listens on a
+port fails in any planned node. Plan no node that runs such tests, nor a
+whole test suite that contains them. The engine runs --verify-cmd outside
+the sandbox at the sinks, and that is where such tests run. When this run
+has no --verify-cmd, have the final check node's prompt tell it to say in
+its reply that such tests were not run.

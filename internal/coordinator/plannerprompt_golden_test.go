@@ -227,3 +227,28 @@ func TestPlannerPromptCodexNoCommit(t *testing.T) {
 		}
 	}
 }
+
+// #316: the no-server-tests paragraph reaches the first attempt, its repair
+// and a continuation exactly once each, right after the no-commit paragraph
+// and before the continuation section; without the option it reaches none.
+func TestPlannerPromptCodexNoServerTests(t *testing.T) {
+	first, repair, continuation := plannerPrompts(t, WithCodexRuntime())
+	for name, call := range map[string]runner.NodeInvocation{"first": first, "repair": repair, "continuation": continuation} {
+		if n := strings.Count(call.Prompt, plannerCodexNoServerTestsSentence); n != 1 {
+			t.Errorf("%s prompt carries the no-server-tests paragraph %d times, want 1", name, n)
+		}
+		if !strings.Contains(call.Prompt, plannerCodexNoCommitSentence+plannerCodexNoServerTestsSentence) {
+			t.Errorf("%s prompt does not put the no-server-tests paragraph right after the no-commit one", name)
+		}
+	}
+	if s, c := strings.Index(continuation.Prompt, plannerCodexNoServerTestsSentence), strings.Index(continuation.Prompt, goldenRemaining); s < 0 || c < 0 || s > c {
+		t.Errorf("continuation: paragraph at %d, remaining at %d; want the paragraph before the continuation section", s, c)
+	}
+
+	first, repair, continuation = plannerPrompts(t)
+	for name, call := range map[string]runner.NodeInvocation{"first": first, "repair": repair, "continuation": continuation} {
+		if strings.Contains(call.Prompt, plannerCodexNoServerTestsSentence) || strings.Contains(call.Prompt, "loopback") {
+			t.Errorf("%s prompt carries the no-server-tests paragraph without the option", name)
+		}
+	}
+}
