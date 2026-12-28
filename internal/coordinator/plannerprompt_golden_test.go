@@ -227,3 +227,86 @@ func TestPlannerPromptCodexNoCommit(t *testing.T) {
 		}
 	}
 }
+
+// #316: the same prompt with a --verify-cmd too, so the server-test spelling
+// that leaves such tests to --verify-cmd is a reviewed golden diff; the
+// first-codex golden carries the spelling for a run without one.
+func TestPlannerPromptGoldens_CodexRuntimeVerifyCommand(t *testing.T) {
+	first, _, _ := plannerPrompts(t, WithCodexRuntime(), WithVerifyCommand(VerifyCommand{Command: goldenVerifyCommand}))
+	checkPlannerGolden(t, "first-codex-verify-cmd", first.Prompt)
+}
+
+// #316: exactly one server-test spelling reaches the first attempt, its
+// repair and a continuation, right after the no-commit paragraph and before
+// the continuation section, and it is the one for whether the run has a
+// --verify-cmd; without the option neither reaches any of them.
+func TestPlannerPromptCodexServerTests(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		opts      []Option
+		want, not string
+	}{
+		{"no verify-cmd", nil, plannerCodexServerTestsNoVerifyCmdSentence, plannerCodexServerTestsVerifyCmdSentence},
+		{"verify-cmd", []Option{WithVerifyCommand(VerifyCommand{Command: goldenVerifyCommand})}, plannerCodexServerTestsVerifyCmdSentence, plannerCodexServerTestsNoVerifyCmdSentence},
+	} {
+		first, repair, continuation := plannerPrompts(t, append([]Option{WithCodexRuntime()}, tc.opts...)...)
+		for name, call := range map[string]runner.NodeInvocation{"first": first, "repair": repair, "continuation": continuation} {
+			if n := strings.Count(call.Prompt, tc.want); n != 1 {
+				t.Errorf("%s, %s prompt carries its server-test paragraph %d times, want 1", tc.name, name, n)
+			}
+			if strings.Contains(call.Prompt, tc.not) {
+				t.Errorf("%s, %s prompt carries the other server-test paragraph", tc.name, name)
+			}
+			if !strings.Contains(call.Prompt, plannerCodexNoCommitSentence+tc.want) {
+				t.Errorf("%s, %s prompt does not put the server-test paragraph right after the no-commit one", tc.name, name)
+			}
+		}
+		if s, c := strings.Index(continuation.Prompt, tc.want), strings.Index(continuation.Prompt, goldenRemaining); s < 0 || c < 0 || s > c {
+			t.Errorf("%s, continuation: paragraph at %d, remaining at %d; want the paragraph before the continuation section", tc.name, s, c)
+		}
+	}
+
+	for _, opts := range [][]Option{nil, {WithVerifyCommand(VerifyCommand{Command: goldenVerifyCommand})}} {
+		first, repair, continuation := plannerPrompts(t, opts...)
+		for name, call := range map[string]runner.NodeInvocation{"first": first, "repair": repair, "continuation": continuation} {
+			if strings.Contains(call.Prompt, plannerCodexServerTestsVerifyCmdSentence) || strings.Contains(call.Prompt, plannerCodexServerTestsNoVerifyCmdSentence) || strings.Contains(call.Prompt, "loopback") {
+				t.Errorf("%s prompt carries a server-test paragraph without the option", name)
+			}
+		}
+	}
+}
+
+// #316: without a --verify-cmd, a done-list command that runs server tests
+// sends the final check to the unrunnableDoneItemMarker line RunGoal stops
+// on, never a PASS over a done item nothing ran. With one, the paragraph
+// carries the single Codex exception to doneListCommandRule: such a command
+// is left to the verify command the engine runs at the sink, so no planned
+// node runs it (the #316 run's own `go test ./internal/serve` beside
+// `--verify-cmd 'make local'` FAILed on the environment), and the final check
+// neither FAILs for it nor prints the marker line, and no longer asks for a
+// character-for-character match with the verify command.
+func TestPlannerPromptCodexServerTestsNeverPassUnrun(t *testing.T) {
+	flat := func(s string) string { return strings.ReplaceAll(s, "\n", " ") }
+	line := "\n    " + unrunnableDoneItemMarker + " <the command as the goal wrote it>\n"
+	for _, want := range []string{line, "FINAL check node does not run", "replies FAIL", "Never\na PASS over such a command", "--verify-cmd"} {
+		if !strings.Contains(flat(plannerCodexServerTestsNoVerifyCmdSentence), flat(want)) {
+			t.Errorf("no verify-cmd paragraph lacks %q", want)
+		}
+	}
+
+	exception := "Under Codex with a --verify-cmd, a done-list command that runs server tests\n" +
+		"is left to --verify-cmd: the final check does not run it, and its reply\n" +
+		"names it as left to the verify command; this is the one case where the\n" +
+		"verify command stands in for a done-list command, because the engine runs\n" +
+		"it at this sink and a failure there fails the node."
+	for _, want := range []string{exception, "the FINAL check node included, even where a planned Bash pattern covers it", "does not FAIL for such a command, and its reply carries no unrunnable line for it"} {
+		if !strings.Contains(flat(plannerCodexServerTestsVerifyCmdSentence), flat(want)) {
+			t.Errorf("verify-cmd paragraph lacks %q", want)
+		}
+	}
+	for _, not := range []string{unrunnableDoneItemMarker, "character for character", "satisfied only when it IS", "replies FAIL"} {
+		if strings.Contains(plannerCodexServerTestsVerifyCmdSentence, not) {
+			t.Errorf("verify-cmd paragraph still carries %q", not)
+		}
+	}
+}

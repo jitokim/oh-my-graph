@@ -165,7 +165,14 @@ Codex는 `permission_mode: plan`을 read-only sandbox로, 일반 모드를
 커밋도 할 수 없습니다. 이 sandbox가 `.git`을 read-only로 두기 때문에, 그 노드의
 작업은 커밋되지 않은 채로 남습니다 ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
 다만 `workspace-write` 노드에서는 Go 빌드와 테스트가 동작합니다. 엔진이 GOCACHE와
-GOTMPDIR를 그 노드의 workspace 안으로 지정하기 때문입니다.
+GOTMPDIR를 그 노드의 workspace 안으로 지정하기 때문입니다. 단, 로컬 서버를 띄우는
+테스트는 실패합니다. sandbox가 loopback bind까지 막기 때문이며, 그래서 planner는
+그런 테스트를 sandbox 밖에서 실행되는 `--verify-cmd`에 맡기라는 지시를 받습니다.
+`--verify-cmd`가 있으면 그런 테스트를 실행하는 done-list 명령도 그것에 맡겨집니다.
+어떤 노드도 그 명령을 실행하지 않으며, 최종 check도 그 명령 때문에 FAIL하지 않습니다.
+`--verify-cmd`가 없으면 그 명령은 최종 check를 `UNRUNNABLE:` 줄과 함께 FAIL로
+만들고, 그 응답은 `--verify-cmd`를 추가하라고 알려줍니다
+([docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
 Codex는 USD를 보고하지 않고 Claude의 `agent:` 선택자도 구현하지 않으므로,
 `agent:`와 `--max-goal-budget-usd`는 Codex run이 무언가를 쓰기 전에 거부합니다.
 노드의 `budget_usd`는 거부하지 않습니다. 묶을 USD가 없어 그저 적용될 수 없을

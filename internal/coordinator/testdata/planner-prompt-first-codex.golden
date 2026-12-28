@@ -300,3 +300,16 @@ This run's nodes run under the Codex runtime, whose sandbox keeps .git
 read-only, so no planned node can commit: plan no commit step and tell no
 node to commit, stage or amend. Changes stay in the working tree for the
 operator, and the end-of-run 'working tree:' line reports them.
+
+The Codex sandbox also denies network access inside a node, loopback binds
+on 127.0.0.1 included, so a server test (a test that starts a local server
+or listens on a port) fails in any planned node. Plan no node that runs a
+server test that is not a done-list command. If a done-list command runs
+tests that start a local server or listen on a port, it cannot pass inside
+the Codex sandbox, so the FINAL check node does not run it: under the
+done-list rule above it replies FAIL with one line per such command, in
+exactly this form:
+    UNRUNNABLE: <the command as the goal wrote it>
+The engine then stops the goal loop. The reply also tells the user to
+re-run with --verify-cmd, which the engine runs outside the sandbox. Never
+a PASS over such a command.

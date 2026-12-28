@@ -169,7 +169,13 @@ pushes or calls `gh`. A `workspace-write` (or read-only) Codex node cannot
 commit either, because that sandbox keeps `.git` read-only, so its work stays
 uncommitted ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)). Go builds and tests
 do work in a `workspace-write` node, because the engine sets GOCACHE and
-GOTMPDIR inside its workspace. Codex does
+GOTMPDIR inside its workspace. A test that starts a local server does not,
+because the sandbox denies even loopback binds, so the planner is told to
+leave such tests to `--verify-cmd`, which runs outside the sandbox. With a
+`--verify-cmd`, a done-list command that runs them is left to it too: no node
+runs it, and the final check does not FAIL for it. With no `--verify-cmd`, it
+makes the final check FAIL with an `UNRUNNABLE:` line, and the reply tells you
+to add `--verify-cmd` ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)). Codex does
 not report USD or implement Claude's `agent:` selector, so `agent:` and
 `--max-goal-budget-usd` are rejected before a Codex run spends anything; the
 ledger labels its USD cost `unknown` rather than inventing `$0`. A
