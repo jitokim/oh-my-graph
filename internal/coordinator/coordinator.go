@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1097,6 +1098,8 @@ func toolName(rule string) string {
 //     (validatePlannedNodeVerify);
 //   - no planned node may set description, gate or not
 //     (validatePlannedNodeDescription, #346);
+//   - no planned node whose prompt asks for both PASS and FAIL may leave
+//     success_check.result_matches empty (validatePlannedNodeVerdictPin, #470);
 //   - no planned node may set agent (validatePlannedNodeAgent);
 //   - no planned node may set worktree (validatePlannedNodeWorktree);
 //   - no planned node may declare a feedback max above
@@ -1283,6 +1286,7 @@ func plannedNodeRefusals(node graph.Node, declared []string, offered []ReuseEntr
 	add(validatePlannedNodeCwd(node))
 	add(validatePlannedNodeVerify(node))
 	add(validatePlannedNodeDescription(node))
+	add(validatePlannedNodeVerdictPin(node))
 	add(validatePlannedNodeAgent(node))
 	add(validatePlannedNodeWorktree(node))
 	add(validatePlannedNodeFeedback(node))
@@ -1797,6 +1801,38 @@ func validatePlannedNodeDescription(node graph.Node) *PlanError {
 	}
 	return &PlanError{
 		Reason: fmt.Sprintf("planned node %q wrote a description; only a hand-written gate carries one, and auto mode never plans a gate", node.ID),
+	}
+}
+
+// verdictTokenPattern finds a bare, uppercase PASS or FAIL as a whole word.
+var verdictTokenPattern = regexp.MustCompile(`\b(PASS|FAIL)\b`)
+
+// validatePlannedNodeVerdictPin refuses a planned node whose prompt asks for a
+// PASS-or-FAIL verdict while its success_check declares no result_matches
+// (#470). Nothing reads such a reply: the node answers FAIL, exits 0, and the
+// engine records a pass. The planner prompt already hands out the pin — the
+// whole-reply plannedVerdictPattern for a check node, a prefix verdict for one
+// that must keep a report — and this is the half that was prose only.
+//
+// Both tokens are required, case-sensitive and as whole words, because that is
+// what a verdict prompt reads like ("reply PASS ... otherwise FAIL"); one token
+// alone, or "pass" in prose, is not a verdict request. A node citing reuse:
+// carries no prompt of its own here (a prompt beside reuse: is refused), so it
+// is judged on the shape's prompt after the splice, by checkSplicedNodes —
+// every shipped shape that asks for both tokens already declares the pin.
+func validatePlannedNodeVerdictPin(node graph.Node) *PlanError {
+	if node.SuccessCheck.ResultMatches != "" {
+		return nil
+	}
+	tokens := map[string]bool{}
+	for _, token := range verdictTokenPattern.FindAllString(node.Prompt, -1) {
+		tokens[token] = true
+	}
+	if !tokens["PASS"] || !tokens["FAIL"] {
+		return nil
+	}
+	return &PlanError{
+		Reason: fmt.Sprintf("planned node %q asks for PASS or FAIL with no result_matches; give it \"exit_zero\": true and the whole-reply pin, or the prefix verdict if it keeps a report", node.ID),
 	}
 }
 
