@@ -333,6 +333,23 @@ has no open issue behind it.
   and every Claude node, are left as they were. If any of these paths is a
   symlink, the engine refuses it and fails the node, so a node cannot redirect
   the engine's writes outside the workspace.
+- **A Codex node cannot listen on a port, loopback included, so a test that
+  starts a local server fails inside it.**
+  Measured 2026-12-28 on main `102fb80` with codex-cli 0.171.0: the
+  `workspace-write` sandbox denies every socket, binds on 127.0.0.1 included.
+  Python's `socket()` raised "PermissionError: [Errno 1] Operation not
+  permitted", and `go test ./internal/serve` failed in `httptest.NewServer`.
+  In run `20261228-000714.768321859-1` the planner gave a Codex check node
+  `go test -count=1 ./internal/serve`, and that node replied FAIL because it
+  could not listen on a local TCP port. The run's `--verify-cmd 'make local'`
+  runs on the host, outside the sandbox, and passed. Under Codex the planner
+  is now told to plan no node that runs such tests, or a whole suite that
+  contains them, and to leave them to `--verify-cmd`. With no `--verify-cmd`,
+  the final check node is told to say they were not run. Nothing validates
+  this. Lifting the limit (`sandbox_workspace_write.network_access`) is an
+  open security design question in
+  [#316](https://github.com/jitokim/oh-my-graph/issues/316); this limitation
+  is unchanged.
 - **Model inheritance is Claude-only.** Under `--runtime codex`, a planned node
   runs the model `codex` itself defaults to; `--ignore-user-config` withholds
   `~/.codex/config.toml`'s `model` key, and oh-my-graph does not read it. A

@@ -303,6 +303,10 @@ the failure costs** — the shipped graphs cover all three shapes:
 So "does the work and then fails" is only the last-node case. A graph can also
 publish from a node that is not its last (`apply-flags`), which is why the
 disclosure names positions rather than a list of "graphs that publish".
+The boundary covers loopback too: a `workspace-write` node cannot bind
+127.0.0.1 (measured 2026-12-28, codex-cli 0.171.0), so a test that starts a
+local server fails inside it, and under Codex the planner is told to leave
+such tests to `--verify-cmd`, which runs on the host (#316).
 
 Two remedies exist, both per node rather than per run, and both are the user's
 call rather than something oh-my-graph selects: `permission_mode:
