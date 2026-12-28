@@ -276,28 +276,37 @@ func TestPlannerPromptCodexServerTests(t *testing.T) {
 	}
 }
 
-// #316: neither server-test spelling lets a final check PASS over a done-list
-// command that runs server tests and nothing ran. Both send it to the
-// unrunnableDoneItemMarker line RunGoal stops on, and the --verify-cmd one
-// says such a command is met only when it is the verify command itself, so
-// the done-list rule's "runs that command once" for a covered command (the
-// #316 run's own `go test ./internal/serve` beside `--verify-cmd 'make local'`)
-// does not send the check node into the sandbox to FAIL on the environment.
+// #316: without a --verify-cmd, a done-list command that runs server tests
+// sends the final check to the unrunnableDoneItemMarker line RunGoal stops
+// on, never a PASS over a done item nothing ran. With one, the paragraph
+// carries the single Codex exception to doneListCommandRule: such a command
+// is left to the verify command the engine runs at the sink, so no planned
+// node runs it (the #316 run's own `go test ./internal/serve` beside
+// `--verify-cmd 'make local'` FAILed on the environment), and the final check
+// neither FAILs for it nor prints the marker line, and no longer asks for a
+// character-for-character match with the verify command.
 func TestPlannerPromptCodexServerTestsNeverPassUnrun(t *testing.T) {
+	flat := func(s string) string { return strings.ReplaceAll(s, "\n", " ") }
 	line := "\n    " + unrunnableDoneItemMarker + " <the command as the goal wrote it>\n"
-	for name, paragraph := range map[string]string{
-		"verify-cmd":    plannerCodexServerTestsVerifyCmdSentence,
-		"no verify-cmd": plannerCodexServerTestsNoVerifyCmdSentence,
-	} {
-		for _, want := range []string{line, "FINAL check node does not run", "replies FAIL", "Never\na PASS over such a command", "--verify-cmd"} {
-			if !strings.Contains(strings.ReplaceAll(paragraph, "\n", " "), strings.ReplaceAll(want, "\n", " ")) {
-				t.Errorf("%s paragraph lacks %q", name, want)
-			}
+	for _, want := range []string{line, "FINAL check node does not run", "replies FAIL", "Never\na PASS over such a command", "--verify-cmd"} {
+		if !strings.Contains(flat(plannerCodexServerTestsNoVerifyCmdSentence), flat(want)) {
+			t.Errorf("no verify-cmd paragraph lacks %q", want)
 		}
 	}
-	for _, want := range []string{"satisfied only when it IS the\nverify command", "even where a planned Bash pattern covers it"} {
-		if !strings.Contains(strings.ReplaceAll(plannerCodexServerTestsVerifyCmdSentence, "\n", " "), strings.ReplaceAll(want, "\n", " ")) {
+
+	exception := "Under Codex with a --verify-cmd, a done-list command that runs server tests\n" +
+		"is left to --verify-cmd: the final check does not run it, and its reply\n" +
+		"names it as left to the verify command; this is the one case where the\n" +
+		"verify command stands in for a done-list command, because the engine runs\n" +
+		"it at this sink and a failure there fails the node."
+	for _, want := range []string{exception, "the FINAL check node included, even where a planned Bash pattern covers it", "does not FAIL for such a command"} {
+		if !strings.Contains(flat(plannerCodexServerTestsVerifyCmdSentence), flat(want)) {
 			t.Errorf("verify-cmd paragraph lacks %q", want)
+		}
+	}
+	for _, not := range []string{unrunnableDoneItemMarker, "character for character", "satisfied only when it IS", "replies FAIL"} {
+		if strings.Contains(plannerCodexServerTestsVerifyCmdSentence, not) {
+			t.Errorf("verify-cmd paragraph still carries %q", not)
 		}
 	}
 }
