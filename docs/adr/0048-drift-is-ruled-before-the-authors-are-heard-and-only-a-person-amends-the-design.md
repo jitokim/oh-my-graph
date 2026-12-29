@@ -358,7 +358,11 @@ the captain in five ways:
   included. `rule`'s `result_matches` admits it
   (`graphs/fragments/drift-nego.yaml:148`), and if no fix-code item is left,
   `fix` answers `PASS` (`graphs/fragments/drift-nego.yaml:172-173`); either way
-  the omitted items are never ruled and reach no person.
+  the omitted items are never ruled and reach no person. The same holds for a
+  `RESOLVED:` array that names an item with outcome amend-design, or an
+  outcome the prompt does not list: the headline passes, no fix-code item is
+  left, `fix` answers `PASS`, and the amend-design never reaches a person
+  (`graphs/fragments/drift-nego.yaml:132-138`, `:148`).
 - **(v) A malformed DRIFT report.** `check` answers `DRIFT:` with no array, an
   array that does not parse, an item with no id, or an empty array (`[]`). The
   token passes
@@ -412,7 +416,13 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   against a report with items is refused. A `DRIFT:` report with no countable
   id, an empty array included, never reaches the ruling step: closure (v)
   refuses it first and escalates to a person, so `RESOLVED: []` never passes
-  against it.
+  against it. The same check reads each item's outcome. An outcome other than
+  fix-code, accept-deviation or amend-design is refused. An outcome that
+  contradicts the reply's headline is refused: a `RESOLVED:` array may hold
+  only fix-code and accept-deviation, and an `AMEND_DESIGN:` array must hold
+  at least one amend-design. So an item whose outcome is amend-design goes
+  only through the person path, the amend-design stop; it can never pass
+  under `RESOLVED:` to `fix`.
 - **(v) closed by an engine check of the report's shape.** When `check`
   answers `DRIFT:` (anywhere in its **whole** reply, as for closure (ii)) and
   the JSON array is missing, cannot be parsed, or holds an item with no `id`,
@@ -685,7 +695,11 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
     here too),
     that counts DRIFT item ids over `check`'s whole reply as (ii) does and
     refuses `rule`'s ruling unless each id appears in its array exactly once
-    and the array holds no id `check` did not report;
+    and the array holds no id `check` did not report; and, function
+    `checkRulingOutcomes` in the same new file (*not yet existing*), that
+    refuses an unknown outcome and an outcome that contradicts the headline
+    (amend-design under `RESOLVED:`, or an `AMEND_DESIGN:` array with no
+    amend-design item);
   - (v) an engine check, function `checkDriftReport` in the same new file
     `internal/coordinator/driftruling.go` (*not yet existing*), that refuses a
     `DRIFT:` reply whose array is missing, cannot be parsed, holds an item
@@ -736,7 +750,12 @@ All on loaded graphs and the fake runner; no real model.
     engine refuses each of these rulings from `rule`: an array that omits
     `D2`; `RESOLVED: []`; an array that lists `D1` twice; and an array that
     adds `D3`, an id `check` did not report. An array that names `D1` and
-    `D2` once each, with any outcomes, passes the id check.
+    `D2` once each, with any outcomes, passes the id check. Against the same
+    report, the engine also refuses: `RESOLVED:` with `D1` as amend-design
+    (and no fix-code item, so `fix` would answer `PASS`); an item whose
+    outcome is unknown (`"outcome":"ignore"`); and `AMEND_DESIGN:` whose
+    items are all fix-code or accept-deviation. `AMEND_DESIGN:` with `D1` as
+    amend-design reaches the amend-design stop, not `fix`.
 12. Closure (v): four `check` replies, a `DRIFT:` with no array, a `DRIFT:`
     whose array does not parse, a `DRIFT:` whose array holds an item with
     no `id`, and `DRIFT: []`, are each refused by the engine and escalate to a
