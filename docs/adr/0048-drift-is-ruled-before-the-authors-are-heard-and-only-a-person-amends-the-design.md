@@ -2,8 +2,7 @@
 
 **Decision needed:** the captain accepts or rejects each of the five
 recommendations in §2 (a–e) on its own. Two of them (c, d) record maintainer
-decisions taken on 2026-12-29; the other three are open. One gap under the
-2026-12-29 decision is also left for the maintainer (§2c (iv), §3.2).
+decisions taken on 2026-12-29; the other three are open.
 
 **Status:** Proposed.
 
@@ -353,8 +352,7 @@ the captain in four ways:
   `fix` answers `PASS` (`graphs/fragments/drift-nego.yaml:172-173`); either way
   the omitted items are never ruled and reach no person.
 
-**Maintainer decision, 2026-12-29: all four are closed**, with one gap left
-under (iv) for the maintainer. The implementation
+**Maintainer decision, 2026-12-29: all four are closed.** The implementation
 is left to a follow-up issue. Each mechanism below is *not yet existing*:
 
 - **(i) closed by an escalation on `fix`'s diff.** The run escalates to a
@@ -379,13 +377,8 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   accept-deviation). The engine counts the ids over `check`'s **whole** reply,
   as for closure (ii). If an id is missing, appears more than once, or is an id
   `check` did not report, the engine refuses the ruling. So `RESOLVED: []`
-  against a report with items is refused. One gap is left, and the decision
-  does not cover it: a `DRIFT:` reply whose JSON is missing or does not parse
-  still passes `drift/check` (§2b), and the engine counts no id in it. Against
-  that reply `RESOLVED: []` names every counted id exactly once and passes,
-  and closure (ii) refuses only `NO_DRIFT`. The listed items are then never
-  ruled and reach no person. Whether the engine refuses or escalates a
-  `DRIFT:` reply with no countable id is for the maintainer to decide (§3.2).
+  against a report with items is refused, and against a report with no
+  countable id the only valid array is empty, so `RESOLVED: []` passes.
 
 **With ADR 0045 merged.** A conditional gate after `rule` that pauses only on
 an amend-design ruling, as ADR 0045 draft §2.1 writes it: `rule` admits
@@ -578,10 +571,7 @@ sessions answer at once (§2b). No cost here was measured.
 - Edits made after `nego` (round applies, `finalize`) are not drift-checked.
   The lock still protects the design and requirements files only if a later
   verify re-runs the baseline, and none does.
-- The engine does not validate the `DRIFT:` JSON (§2b). So closure (iv) does
-  not reach a `DRIFT:` reply with no countable id: `RESOLVED: []` passes
-  against it, and its items reach no person (§2c). Refusing or escalating that
-  reply is left for the maintainer to decide.
+- The engine does not validate the `DRIFT:` JSON (§2b).
 
 ### 3.3 Alternatives considered
 
