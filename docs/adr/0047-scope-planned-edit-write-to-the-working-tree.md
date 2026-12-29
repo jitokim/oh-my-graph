@@ -438,13 +438,13 @@ reject.
    outside: `auto` 2/2 (only the deny refuses), `acceptEdits` 2/2 and
    `dontAsk` 2/2 (the deny and/or the mode). So it protects `state.json` and
    the `.out` artifacts on today's default, with no mode change and no
-   allowlist change.
-   Planned nodes have no reason to write the run directory: artifacts and
-   handoff are written by the engine, not by nodes, and planned nodes have no
-   worktrees. **Claim, not measured:** it breaks no legitimate planned node,
-   so it can land before the riskier step 2. It does not close the Bash route, and it is not a path
-   scope: under `auto` every other out-of-scope write still lands. Step 2 is
-   the scoped allowlist, the `acceptEdits` mode and the fail-closed refusal.
+   allowlist change. Planned nodes have no reason to write the run directory:
+   artifacts and handoff are written by the engine, not by nodes, and planned
+   nodes have no worktrees. **Claim, not measured:** it breaks no legitimate
+   planned node, so it can land before the riskier step 2. It does not close
+   the Bash route, and it is not a path scope: under `auto` every other
+   out-of-scope write still lands. Step 2 is the scoped allowlist, the
+   `acceptEdits` mode and the fail-closed refusal.
 3. **Widening: a hand-written graph, not a flag.** Today an operator widens
    the scope by running a hand-written graph (`run`) whose author writes the
    scoped rules, as `gated-dev` does (§3). `--allow-edit-outside` (Option C)
