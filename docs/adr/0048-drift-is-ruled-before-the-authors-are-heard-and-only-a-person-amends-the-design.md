@@ -493,8 +493,8 @@ result.
 ### 2d. Negotiation rounds
 
 **Recommendation (maintainer decision, 2026-12-29): one round by default. One
-interview, one ruling, one fix attempt. Anything still open escalates to the
-person instead of looping.**
+interview, one ruling, one fix attempt, then drift-check once more. Anything
+still open escalates to the person instead of looping.**
 
 This is what the fragment already does. It declares no `feedback:` arc
 (`graphs/fragments/drift-nego.yaml:58-217`). The retries it has are not rounds:
@@ -504,14 +504,23 @@ a retry re-runs one node against the same inputs
 once on a crash (`:153`), and `fix` once on a crash or a failed suite (`:217`).
 
 "Still open" means one of three things. The first two already stop the run for
-a person; the third is caught by the next drift check:
+a person; the third is caught by a second drift check after `fix`:
 
 - an amend-design ruling (the stop in §2c);
 - `fix` still failing its engine-run baseline or suite after its one retry
   (halt-on-fail);
 - a fix that leaves a drift item unresolved. Nothing detects this inside the
-  run today; the next drift check would. A second check after `fix` is not
-  proposed here (§3.3).
+  run today. **Maintainer decision, 2026-12-29:** after `fix`, drift-check runs
+  once more (§2e, *not yet existing*). If it reports any DRIFT item, the run
+  escalates to a person; it does not start a second negotiation. That is "one
+  negotiation round, then a person". The second check goes through closures
+  (ii) and (v) exactly like the first: its items are counted over its whole
+  reply, so `NO_DRIFT` followed by `DRIFT:` counts as drift, and a malformed
+  report or `DRIFT: []` is refused and escalated. The sha256 comparison of
+  closure (i) runs separately, after `fix`, and it runs even when the second
+  check answers `NO_DRIFT`. The cost is one more baseline session, one more
+  check session and one more baseline script run on every run, a clean one
+  included (§2e).
 
 Why not loop. ADR 0010 requires every feedback loop to declare `max`, with no
 default, because an unbounded loop on a paid runtime must be unrepresentable
@@ -538,11 +547,19 @@ round2 → round3 → finalize` (`graphs/adr-driven-dev.yaml:5-7`), with inputs
 `repo` and `task` only (`:51`). It cites neither fragment.
 
 **Placement.** Cite `drift-check` as `drift` with `depends_on: [localrun]`,
-then `drift-nego` as `nego` with `depends_on: [drift]`, and move `round1` to
-`depends_on: [nego]` (today `[localrun]`, `:273`). That is "after `impl` and
+then `drift-nego` as `nego` with `depends_on: [drift]`, then `drift-check`
+again as `recheck` with `depends_on: [nego]`, and move `round1` to
+`depends_on: [recheck]` (today `[localrun]`, `:273`). That is "after `impl` and
 before the review rounds" (issue #386, Plan step 2). It sits after `localrun`,
 not between `impl` and `localrun`, so the check reads code that already passed
 the end-to-end run; `nego/fix` carries its own `make local` evidence.
+`recheck` is the second check of §2d: same design, requirements, base and
+baseline as `drift`, head `HEAD` after `fix`'s commits. If it reports any
+DRIFT item, the run escalates to a person before `round1` (*not yet
+existing*: `recheck/check`'s `result_matches` admits `DRIFT:` today,
+`graphs/fragments/drift-check.yaml:135`). Closures (ii) and (v) apply to its
+reply as to `drift`'s, and closure (i)'s sha256 comparison runs after
+`nego/fix` whatever `recheck` answers.
 
 **Which design, and which base and head.**
 
@@ -597,16 +614,17 @@ runtime nodes, eleven claude sessions and four `make local` runs
 
 | | added | total |
 | --- | --- | --- |
-| runtime nodes | 5 spliced + 1 gate (`design-lock`) | 17 |
-| claude sessions | 5 (one tiny baseline, check, interview, rule, fix) | 16 |
+| runtime nodes | 7 spliced (5 + `recheck`'s 2) + 1 gate (`design-lock`) | 19 |
+| claude sessions | 7 (two tiny baselines, check, interview, rule, fix, second check) | 18 |
 | gate pauses | 1, every run | 1 |
 | `make local` runs | 1 (`nego/fix`'s verify) | 5 |
-| baseline script runs | 2 (`drift/baseline`, then ahead of `fix`'s suite) | 2 |
+| baseline script runs | 3 (`drift/baseline`, ahead of `fix`'s suite, `recheck/baseline`) | 3 |
 
-With ADR 0045 merged, one more gate node (the amend-design gate): 18 nodes,
-still 16 sessions. Worst-case retries add up to four sessions (`check`,
-`interview`, `rule`, `fix`, one each). On a clean check, three of the five new
-sessions answer at once (§2b). No cost here was measured.
+With ADR 0045 merged, one more gate node (the amend-design gate): 20 nodes,
+still 18 sessions. Worst-case retries add up to five sessions (`check`,
+`interview`, `rule`, `fix`, the second check, one each). On a clean check,
+three of the seven new sessions answer at once (§2b); the second check still
+runs in full, so a clean run pays for it too. No cost here was measured.
 
 ## 3. Consequences, alternatives, implementation, tests, falsification
 
@@ -621,6 +639,9 @@ sessions answer at once (§2b). No cost here was measured.
   `failed/nego~rule.out` (`graphs/drift-review.yaml:38-41`).
 - Accept-deviation stays a JSON reason in `rule`'s artifact. Nothing
   aggregates deviations across runs.
+- A fix that leaves drift behind reaches a person in the same run: the second
+  check after `fix` escalates it (§2d). Every run pays two more sessions and
+  one more baseline script run for that check (§2e).
 
 ### 3.2 What it does not fix
 
@@ -648,9 +669,10 @@ sessions answer at once (§2b). No cost here was measured.
 - **Several negotiation rounds by default, via `feedback:`.** Rejected (§2d):
   a gate cannot sit in a feedback body (ADR 0010 point 4), and a default
   bound above one is quiet spend.
-- **A second drift check after `fix`.** Not proposed. It doubles the check's
-  cost to catch a fix that missed an item, which a first dogfood has not shown
-  to happen (§3.6).
+- **No second drift check after `fix`; leave a missed item to the next
+  run's check.** Rejected by the maintainer decision of 2026-12-29 (§2d): a
+  fix that missed an item would pass the run unseen. The second check costs
+  two sessions and one baseline script run per run (§2e).
 - **Attach between `impl` and `localrun`.** Rejected for §2e's reason: check
   code that already ran end to end.
 - **No `design-lock` gate; let a missing lock fail the baseline, then
@@ -664,9 +686,15 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
 - `graphs/adr-driven-dev.yaml`: inputs `design`, `base`, `requirements`,
   `baseline` (*not yet existing* in this graph); a gate `design-lock` after
   `adr-apply`; `use: drift-check` as `drift` and `use: drift-nego` as `nego`
-  after `localrun`; `round1` depending on `nego`; `adr`'s prompt told to write
-  the ADR and requirements at the input paths; the header's cost line updated.
+  after `localrun`; `use: drift-check` again as `recheck` after `nego`;
+  `round1` depending on `recheck`; `adr`'s prompt told to write the ADR and
+  requirements at the input paths; the header's cost line updated.
   Fragments `drift-check` and `drift-nego` exist and need no change for this.
+- The second check's escalation (§2d): function `checkRecheckReport` in the
+  new file `internal/coordinator/driftruling.go` (*not yet existing*), that
+  escalates to a person when `recheck/check` reports any DRIFT item, counted
+  over its whole reply as closure (ii) counts, after closure (v)'s
+  `checkDriftReport` has refused a malformed report or `DRIFT: []`.
 - If ADR 0045 is merged: the `pause_when` key (*not yet existing*; no `pause_when` key
   and no `PauseWhen` field or identifier exists in `internal/` or `cmd/`), the amend-design
   gate in `graphs/fragments/drift-nego.yaml`, and `rule`'s `result_matches`
@@ -718,8 +746,9 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
 All on loaded graphs and the fake runner; no real model.
 
 1. `adr-driven-dev` splices `drift/baseline`, `drift/check`,
-   `nego/interview`, `nego/rule`, `nego/fix` after `localrun`, and
-   `round1/review` depends on `nego/fix`.
+   `nego/interview`, `nego/rule`, `nego/fix` after `localrun`, then
+   `recheck/baseline` and `recheck/check` after `nego/fix`, and
+   `round1/review` depends on `recheck/check`.
 2. `design-lock` is a `type: gate` that `impl` depends on, and `impl` no
    longer depends on `adr-apply` directly.
 3. `drift/baseline`'s verify is bound from inputs only, with `HEAD` appended,
@@ -769,6 +798,13 @@ All on loaded graphs and the fake runner; no real model.
     `DRIFT: []`, are each refused by the engine and escalate to a
     person. Against each of them, `DRIFT: []` included, `rule` is never
     run, so no ruling, `RESOLVED: []` included, reaches the id check.
+13. The second check (§2d): after `fix` answers `PASS` with its verify
+    passing, a `recheck/check` reply of `DRIFT:` with one item, and one of
+    `NO_DRIFT` followed by `DRIFT:` and one item, each escalate to a person
+    before `round1` runs. The six malformed replies of test 12, from
+    `recheck/check`, are each refused and escalate. A bare `NO_DRIFT` lets
+    `round1` run, unless the design, the requirements or the lock changed
+    after `design-lock`: then closure (i)'s comparison still escalates.
 
 ### 3.6 What would show this decision wrong
 
@@ -780,8 +816,9 @@ All on loaded graphs and the fake runner; no real model.
   real drift is found later in review rounds that the check passed, the check
   prompt or the requirements format is wrong, not this split.
 - **One round is not enough.** If `fix` often leaves fix-code items unresolved
-  (found by the next drift check, or by `round1`), the default should grow,
-  with an explicit `max`, or a second check after `fix` should be added.
+  (the second check after `fix` escalates them, §2d), and the person mostly
+  sends them back for another fix, the default should grow, with an explicit
+  `max`.
 - **The captain becomes a bottleneck.** If amend-design stops pile up
   unanswered, a delegate rule is needed. That reopens §2c, not the split.
 - **The `design-lock` pause is routinely rubber-stamped.** If the person
