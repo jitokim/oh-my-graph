@@ -397,9 +397,9 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   (`graphs/fragments/drift-nego.yaml:204-205`); the others run
   `permission_mode: plan` (`graphs/fragments/drift-check.yaml:73-74`,
   `:127-128`; `graphs/fragments/drift-nego.yaml:98-99`, `:143-144`). The
-  engine holds the shas recorded at the `design-lock` gate **in memory** for
-  the whole run, and the comparison reads those values. It also writes them
-  to the run state, `~/.oh-my-graph/runs/<run-id>/state.json`
+  engine holds the shas recorded at the `design-lock` gate **in memory**
+  until the run stops, and the comparison reads those values. It also writes
+  them to the run state, `~/.oh-my-graph/runs/<run-id>/state.json`
   (DESIGN.md:2682), outside the working tree, but only as a record for
   `resume`, never as the comparison's baseline. So a Bash edit to
   `state.json` during a run cannot fool the comparison. `state.json` lies in
@@ -407,14 +407,18 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   Option A, §4 item 2; not in the repository at `3b09777`, so cited by
   section; proposed, *not yet existing*, and as proposed appended to planned
   nodes only, ADR 0047 §3). Bash, `make` and a codex node can still write it
-  (§3.2). The in-memory shas change only when a person passes a human gate,
-  `design-lock` or the amend-design gate. The reason: a file inside the
-  repository can be rewritten by any node that holds `Edit` or `make`, as the
-  Makefile route shows, so a baseline kept there would pass on whatever the
-  node wrote. Without ADR 0045 there is no amend-design gate, so nothing
-  moves the recorded shas after `design-lock`: a `--retry-failed` after the
-  captain amends the design keeps the old ones, and the comparison after
-  `nego/fix` escalates (§2c, *Without it*).
+  (§3.2). Within one engine process, the in-memory shas change only when a
+  person passes a human gate, `design-lock` or the amend-design gate. The
+  exception is a run that stops and is picked up again: on `resume` /
+  `--retry-failed` the engine reads the shas back from `state.json`, which a
+  node may have rewritten through Bash first (§3.2). The reason: a file
+  inside the repository can be rewritten by any node that holds `Edit` or
+  `make`, as the Makefile route shows, so a baseline kept there would pass
+  on whatever the node wrote. Without ADR 0045 there is no amend-design
+  gate, so no gate moves the recorded shas after `design-lock` (a resume
+  can, §3.2): a `--retry-failed` after the captain amends the design keeps
+  the old ones, and the comparison after `nego/fix` escalates (§2c,
+  *Without it*).
 - **(ii) closed by an engine check of the ruling against the report.** The
   engine counts DRIFT items over `check`'s **whole** reply, not only its first
   line. A reply of `NO_DRIFT` followed by `DRIFT: [...]` counts as having
@@ -681,7 +685,12 @@ runs in full, so a clean run pays for it too. No cost here was measured.
   path: closure (v) refuses it and escalates to a
   person (§2b, §2c).
 - `state.json` is not out of every node's reach. ADR 0047's run-dir deny
-  covers Edit and Write only. Bash can write `state.json`: `fix` runs `make`
+  covers Edit and Write only, and as proposed it is appended to planned
+  nodes only (ADR 0047 §3). `adr-driven-dev`, the only graph that records
+  shas, is hand-written, so there even Edit and Write are uncovered: `fix`
+  and `impl` hold bare `Edit` and `Write`
+  (`graphs/fragments/drift-nego.yaml:204`, `graphs/adr-driven-dev.yaml:175`).
+  Bash can write `state.json` too: `fix` runs `make`
   (`graphs/fragments/drift-nego.yaml:204`), and `adr-driven-dev`'s `impl`
   holds `Bash(make *)` (`graphs/adr-driven-dev.yaml:175-176`). A codex node
   can write it directly when `OMG_HOME` is under `/tmp` (ADR 0047 §1.4).
@@ -753,11 +762,12 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
     shas are recorded there and `fix`'s diff check covers (i) alone. The
     shas are set by function `recordLockedShas` in the same new file (*not
     yet existing*), only when a person passes `design-lock` or the
-    amend-design gate. It holds them in memory for the whole run, and
+    amend-design gate. It holds them in memory until the run stops, and
     `checkLockedShas` compares against those in-memory values, never against
     `state.json` (*not yet existing*: the engine keeps no in-memory baseline
     of this kind today). `recordLockedShas` also writes them to the run's
-    `state.json`, outside the working tree, as a record for `resume` only;
+    `state.json`, outside the working tree, as a record for `resume` only,
+    which reads them back as the baseline (§3.2);
   - (ii) an engine check that counts DRIFT items over `check`'s whole reply
     and refuses `rule`'s `NO_DRIFT` when there is at least one, and that
     escalates a design-level item `rule` closed as accept-deviation, with
