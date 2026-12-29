@@ -306,7 +306,8 @@ nego prompt answers a NO_DRIFT report with a bare `NO_DRIFT`, and `fix` with
 `PASS` (`graphs/fragments/drift-nego.yaml:68-69`, `:117`, `:172-173`;
 `graphs/drift-review.yaml:43-44`). `fix`'s `verify:` still runs once
 (DESIGN.md:856-861). The clean path is visible only as five PASS rows whose
-artifacts read `NO_DRIFT` / `PASS`.
+artifacts read `NO_DRIFT` / `PASS`; in `adr-driven-dev`, seven, with
+`recheck/baseline` and `recheck/check` (§2e).
 
 ### 2c. Who approves amend-design
 
@@ -386,16 +387,26 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   a person, whichever node changed it: `impl`, `fix`, a review round's
   `apply` or `finalize`. The engine runs that comparison at `drift/baseline`,
   after `nego/fix`, and after each later node that holds a write tool
-  (`round1/apply`, `round2/apply`, `finalize`). The recorded shas, the
+  (`round1/apply`, `round2/apply`, `finalize`). The comparison after
+  `finalize` runs after `finalize` has pushed the branch and opened the draft
+  pull request (`graphs/adr-driven-dev.yaml:349-352`), so a change it made to
+  the locked files still escalates, but reaches a person only once it is
+  published. `drift-review` has no `design-lock` gate, so it has no recorded
+  shas and the comparison does not run there. There (i) rests on the check
+  on `fix`'s diff: `fix` is its only node with a write tool
+  (`graphs/fragments/drift-nego.yaml:204-205`); the others run
+  `permission_mode: plan` (`graphs/fragments/drift-check.yaml:73-74`,
+  `:127-128`; `graphs/fragments/drift-nego.yaml:98-99`, `:143-144`). The recorded shas, the
   comparison's baseline, live where no node can write them: in the engine's
   run state, `~/.oh-my-graph/runs/<run-id>/state.json` (DESIGN.md:2682),
   outside the working tree. They change only when a person passes a human
   gate, `design-lock` or the amend-design gate. The reason: a file inside the
   repository can be rewritten by any node that holds `Edit` or `make`, as the
   Makefile route shows, so a baseline kept there would pass on whatever the
-  node wrote. Without ADR 0045 there is no amend-design gate: a person who
-  amends the design starts a new run, whose `design-lock` records the new
-  shas, and a `--retry-failed` keeps the old ones and escalates.
+  node wrote. Without ADR 0045 there is no amend-design gate, so nothing
+  moves the recorded shas after `design-lock`: a `--retry-failed` after the
+  captain amends the design keeps the old ones, and the comparison after
+  `nego/fix` escalates (§2c, *Without it*).
 - **(ii) closed by an engine check of the ruling against the report.** The
   engine counts DRIFT items over `check`'s **whole** reply, not only its first
   line. A reply of `NO_DRIFT` followed by `DRIFT: [...]` counts as having
@@ -484,11 +495,15 @@ authored nodes, so it stays in `adr-driven-dev`'s own graph (§2e).
 first (`graphs/drift-review.yaml:33-41`). The captain amends the design (or
 does not), rewrites the lock if it changed, and runs again. For `drift-review`
 that is a new run, as its header says (`graphs/drift-review.yaml:35-36`).
-`resume --retry-failed` also works, because it keeps PASS records and re-runs
-only the failed node onward (DESIGN.md:2951-2957). But it re-runs `rule` as a
-fresh session, which may rule differently (ADR 0045 draft §1.3). So after a
-`--retry-failed` the captain reads the new ruling before trusting `fix`'s
-result.
+For `drift-review`, `resume --retry-failed` also works, because it keeps PASS
+records and re-runs only the failed node onward (DESIGN.md:2951-2957). But it
+re-runs `rule` as a fresh session, which may rule differently (ADR 0045 draft
+§1.3). So after a `--retry-failed` the captain reads the new ruling before
+trusting `fix`'s result. In `adr-driven-dev` it does not work after an
+amendment: it keeps every PASS record and replays gate decisions unchanged
+(DESIGN.md:2951-2957), so `design-lock` does not run again and the recorded
+shas stay those of the old design. `rule` and `fix` run again, and the sha256
+comparison after `nego/fix` escalates (closure (i)).
 
 ### 2d. Negotiation rounds
 
@@ -710,7 +725,10 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
     (both *not yet existing*), of the design, the requirements and the lock
     against the shas recorded at `design-lock`, run at `drift/baseline`,
     after `nego/fix`, `round1/apply`, `round2/apply` and `finalize`, that
-    escalates to a person on any difference, whichever node made it. The
+    escalates to a person on any difference, whichever node made it (the
+    one after `finalize` only once the draft pull request is open). It runs
+    in `adr-driven-dev` only: `drift-review` has no `design-lock`, so no
+    shas are recorded there and `fix`'s diff check covers (i) alone. The
     shas are written to the run's `state.json`, outside the working tree, by
     function `recordLockedShas` in the same new file (*not yet existing*),
     only when a person passes `design-lock` or the amend-design gate;
