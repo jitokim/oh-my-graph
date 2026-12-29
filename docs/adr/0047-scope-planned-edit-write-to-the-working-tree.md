@@ -20,13 +20,12 @@ node that holds `Edit` or `Write` may write any file the operator's uid can
 reach, and the only file anything checks afterwards is the `--verify-cmd`
 script ([#363](https://github.com/jitokim/oh-my-graph/issues/363)).
 
-**Where the addresses point.** First written against
-`c9a91de8af85b58bd48ca2dd5dac3e5939a32480`. Re-addressed on 2026-12-29 against
+**Where the addresses point.** Every `file:line` below points at
 `e36d884918035972a88b1729d3071b1ecb7b21a0`, the `main` this branch
-(`docs/adr-0047-scoped-edit`) now contains. Every `file:line` below was read at
-that commit. Code that does not exist yet is named by file **and** function and
-marked *not yet existing*, because the line goes stale when the diff lands and
-the name does not. Constants, flags and fields this ADR introduces are marked
+(`docs/adr-0047-scoped-edit`) now contains, and was read at that commit on
+2026-12-29. The ADR was first written on 2026-10-22. Code that does not exist
+yet is named by file **and** function and marked *not yet existing*, because
+the line goes stale when the diff lands and the name does not. Constants, flags and fields this ADR introduces are marked
 *chosen*: they are design choices, not measurements. A sentence about what
 Claude Code or Codex does is a claim about that CLI, not about this
 repository, and says so.
