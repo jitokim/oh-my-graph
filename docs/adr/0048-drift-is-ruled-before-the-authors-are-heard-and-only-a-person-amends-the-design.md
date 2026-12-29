@@ -702,8 +702,8 @@ All on loaded graphs and the fake runner; no real model.
 12. Closure (v): four `check` replies, a `DRIFT:` with no array, a `DRIFT:`
     whose array does not parse, a `DRIFT:` whose array holds an item with
     no `id`, and `DRIFT: []`, are each refused by the engine and escalate to a
-    person. Against the `DRIFT: []` reply, `rule` is never run, and a
-    `RESOLVED: []` ruling fed to the id check does not pass.
+    person. Against each of them, `DRIFT: []` included, `rule` is never
+    run, so no ruling, `RESOLVED: []` included, reaches the id check.
 
 ### 3.6 What would show this decision wrong
 
