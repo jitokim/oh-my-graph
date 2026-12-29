@@ -11,8 +11,8 @@
 // dispatch switch and every subcommand's FlagSet, so neither can drift):
 //
 //	oh-my-graph init [dir]
-//	oh-my-graph run <graph.yaml> [--dry-run] [--auto-approve <gate-id> ...] [--input k=v ...] [--input-file <path> ...] [--concurrency N] [--continue-on-fail] [--no-web]
-//	oh-my-graph auto "<goal>" [--plan-only] [--verify-cmd 'CMD'] [--verify-timeout D] [--no-baseline] [--accept-no-build-evidence] [--accept-loaded-user-config] [--conventions <path> ...] [--interview] [--max-cycles N] [--max-goal-budget-usd X] [--input k=v ...] [--input-file <path> ...] [--concurrency N] [--continue-on-fail] [--no-web] [--no-agent-mapping] [--no-agent <name> ...] [--no-skill-activation] [--no-reuse]
+//	oh-my-graph run <graph.yaml> [--dry-run] [--auto-approve <gate-id> ...] [--input k=v ...] [--input-file <path> ...] [--concurrency N] [--continue-on-fail] [--forbid-remote-changes] [--no-web]
+//	oh-my-graph auto "<goal>" [--plan-only] [--verify-cmd 'CMD'] [--verify-timeout D] [--no-baseline] [--accept-no-build-evidence] [--accept-loaded-user-config] [--conventions <path> ...] [--interview] [--max-cycles N] [--max-goal-budget-usd X] [--input k=v ...] [--input-file <path> ...] [--concurrency N] [--continue-on-fail] [--forbid-remote-changes] [--no-web] [--no-agent-mapping] [--no-agent <name> ...] [--no-skill-activation] [--no-reuse]
 //	oh-my-graph lint <graph.yaml>
 //	oh-my-graph design "<goal>" --out <file>
 //	oh-my-graph resume <run-id> (--approve <gate-id> | --reject <gate-id> | --retry-failed) [--verify-cmd 'CMD'] [--verify-timeout D] [--concurrency N] [--no-web] [--no-skill-activation]
@@ -123,7 +123,7 @@ func mainExitCode(args []string) int {
 		return exitCodeForError(err)
 	}
 	code := exitCodeForError(err)
-	if code == 1 {
+	if code == 1 || code == 6 {
 		fmt.Fprintf(os.Stderr, "oh-my-graph: %v\n", err)
 	}
 	return code
@@ -150,6 +150,16 @@ func exitCodeForError(err error) int {
 	var usage *usageRequest
 	if errors.As(err, &usage) {
 		return 0
+	}
+	// A guarded run whose leg observed a forbidden remote change (ADR 0046
+	// §5.1). Checked before the pauses: it ends a leg whatever the scheduler
+	// returned, a pause it withdrew included. Its own code so a script can
+	// tell it from a node failure; unlike 3 and 5 it has a run directory, and
+	// that run reads FAIL — ADR 0023 §2.6's agreement as amended, exit 1 or 6
+	// ↔ FAIL.
+	var forbidden *RemoteChangeForbiddenError
+	if errors.As(err, &forbidden) {
+		return 6
 	}
 	var paused *schedule.PausedError
 	if errors.As(err, &paused) {
@@ -209,8 +219,8 @@ func exitCodeForError(err error) int {
 // registered flag hides a feature. The continuation indent aligns each line
 // under the "usage: " prefix.
 const usageLines = `oh-my-graph init [dir]
-       oh-my-graph run <graph.yaml> [--dry-run] [--auto-approve <gate-id> ...] [--input k=v ...] [--input-file <path> ...] [--concurrency N] [--continue-on-fail] [--no-web]
-       oh-my-graph auto "<goal>" [--plan-only] [--verify-cmd 'CMD'] [--verify-timeout D] [--no-baseline] [--accept-no-build-evidence] [--accept-loaded-user-config] [--conventions <path> ...] [--interview] [--max-cycles N] [--max-goal-budget-usd X] [--input k=v ...] [--input-file <path> ...] [--concurrency N] [--continue-on-fail] [--no-web] [--no-agent-mapping] [--no-agent <name> ...] [--no-skill-activation] [--no-reuse]
+       oh-my-graph run <graph.yaml> [--dry-run] [--auto-approve <gate-id> ...] [--input k=v ...] [--input-file <path> ...] [--concurrency N] [--continue-on-fail] [--forbid-remote-changes] [--no-web]
+       oh-my-graph auto "<goal>" [--plan-only] [--verify-cmd 'CMD'] [--verify-timeout D] [--no-baseline] [--accept-no-build-evidence] [--accept-loaded-user-config] [--conventions <path> ...] [--interview] [--max-cycles N] [--max-goal-budget-usd X] [--input k=v ...] [--input-file <path> ...] [--concurrency N] [--continue-on-fail] [--forbid-remote-changes] [--no-web] [--no-agent-mapping] [--no-agent <name> ...] [--no-skill-activation] [--no-reuse]
        oh-my-graph lint <graph.yaml>
        oh-my-graph design "<goal>" --out <file>
        oh-my-graph resume <run-id> (--approve <gate-id> | --reject <gate-id> | --retry-failed) [--verify-cmd 'CMD'] [--verify-timeout D] [--concurrency N] [--no-web] [--no-skill-activation]
@@ -680,6 +690,9 @@ func runAutoWithRuntime(runtime runner.Runtime, args []string, nodeRunner runner
 		options = append(options, coordinator.WithUserSettingsPath(usermodel.DefaultPath()))
 	} else {
 		fmt.Fprintln(os.Stdout, "Codex runtime: Claude agent mapping and skill activation are unavailable; the generated plan will show the filesystem sandbox policy used for each node.")
+		// Codex only: its sandbox keeps .git read-only, so the planner is told
+		// no node can commit (#457). A Claude run's prompt stays unchanged.
+		options = append(options, coordinator.WithCodexRuntime())
 	}
 	// On both runtimes, and on the coordinator for the goal loop's reason:
 	// every cycle renders the planner prompt afresh, menu included (ADR 0038).
@@ -687,6 +700,10 @@ func runAutoWithRuntime(runtime runner.Runtime, args []string, nodeRunner runner
 	// The commit read above, before the interview; held by the coordinator so
 	// every cycle of the goal loop measures scope from it (#414).
 	options = append(options, coordinator.WithStartCommit(startCommit))
+	// The planner hint of --forbid-remote-changes, on the coordinator so every
+	// cycle's prompt carries it (ADR 0046 §5.2); the snapshot is still what
+	// enforces the flag.
+	options = append(options, remoteChangesOptions(flags.forbidRemoteChanges)...)
 	coord := coordinator.New(nodeRunner, options...)
 	return planAndExecute(ctx, os.Stdout, coord, nodeRunner, flags.commonRunFlags, flags.goal,
 		goalCycleOptions{maxCycles: flags.maxCycles, maxGoalBudgetUSD: flags.maxGoalBudgetUSD}, flags.planOnly, nil,
@@ -1101,10 +1118,11 @@ func executePlan(ctx context.Context, runID string, plan coordinator.Plan, nodeR
 // CLIRunner the caller passed (a node's model-CLI subprocess), a
 // ShellVerifier (a node's success_check.verify command), and a
 // worktree.GitManager (a node's managed `worktree:` checkout) — three of the
-// program's four seams; the fourth arrives already injected as web. A planned
-// graph can declare neither a verification nor a worktree — the coordinator
-// rejects both fields — so for `auto` those two are wired but never reached. toolPolicies is the per-node
-// execution ceiling: auto passes the coordinator's, `run` passes nil.
+// program's five seams; the browser seam arrives already injected as web. A
+// planned graph can declare neither a verification nor a worktree — the
+// coordinator rejects both fields — so for `auto` those two are wired but
+// never reached. toolPolicies is the per-node execution ceiling: auto passes
+// the coordinator's, `run` passes nil.
 // planningCostUSD is the coordinator's one planning-call cost, folded into the
 // ledger's total so an auto run's end-of-run TOTAL COST is honest about the
 // planning step; `run` passes 0 (no planning step), so it shows no planning
@@ -1192,7 +1210,11 @@ func executeGraph(ctx context.Context, runID string, g *graph.Graph, nodeRunner 
 	// One stamp for the leg, so its state.json and its run_started name the
 	// same build (#373).
 	engine := currentEngine()
-	recorder, err := newRunRecorder(runID, graphSourcePath, rawSource, g, fragmentsResolved, flags, toolPolicies, planningCostUSD, goal, engine)
+	// The base commit the remote change record's attribution excludes (ADR
+	// 0046 §5.1), read once, before any node can commit, and carried across
+	// resume in state.json.
+	baseSHA := runBaseCommit()
+	recorder, err := newRunRecorder(runID, graphSourcePath, rawSource, g, fragmentsResolved, flags, toolPolicies, planningCostUSD, goal, engine, baseSHA)
 	if err != nil {
 		return fmt.Errorf("prepare run snapshot: %w", err)
 	}
@@ -1218,7 +1240,9 @@ func executeGraph(ctx context.Context, runID string, g *graph.Graph, nodeRunner 
 	// repo's HEAD (repoDir "" = the process cwd), and whatever was created is
 	// torn down after the run with committed work retained on its branch
 	// (internal/worktree, ADR 0005). A graph with no worktree nodes never
-	// spawns git at all.
+	// acquires a worktree; the leg's remote snapshot (remotechanges.go, #410)
+	// still runs `git remote -v` and `git ls-remote` through a GitManager of
+	// its own.
 	worktrees := worktreeManagerFor(runID)
 
 	// The embedded live view (serve's own listener/handler/lifecycle on an
@@ -1252,6 +1276,8 @@ func executeGraph(ctx context.Context, runID string, g *graph.Graph, nodeRunner 
 	// every `run` of a hand-written graph — gets the bare ShellVerifier.
 	verifier := flags.verifyPins.guard(verify.NewShellVerifier())
 
+	// run_finished is held until the leg's after remote snapshot ends (finish).
+	hold := &finishHold{sink: leg.feed}
 	scheduler := schedule.NewScheduler(nodeRunner, schedule.Options{
 		Concurrency:           flags.concurrency,
 		ContinueOnFail:        flags.continueOnFail,
@@ -1262,9 +1288,14 @@ func executeGraph(ctx context.Context, runID string, g *graph.Graph, nodeRunner 
 		Model:                 flags.plannedModel,
 		Conventions:           conventionsPrefix(flags.conventions),
 		SerializedVerifyNodes: serializedVerify,
+		// The same injected checks still run, as evidence only, when a sink's
+		// reply missed result_matches (#468), so state.json holds the build
+		// result the goal assessor reads. Nil for a hand-written graph, whose
+		// own verify keeps being gated by result_matches.
+		VerifyOnResultMismatchNodes: serializedVerify,
 		// A gate pause also stores the gate's shown description (#348).
 		Recorder:  describePauses(recorder, g, h),
-		EventSink: leg.feed,
+		EventSink: hold,
 		Engine:    engine,
 		OpeningAccounting: schedule.RunAccounting{
 			CostUSD: planningCostUSD, CostUnknown: flags.planningCostUnknown,
@@ -1276,7 +1307,30 @@ func executeGraph(ctx context.Context, runID string, g *graph.Graph, nodeRunner 
 	})
 
 	fmt.Fprintf(os.Stdout, "Running graph %q (run %s)\n\n", g.Name, runID)
-	runErr := scheduler.Run(ctx, g, h, led)
+	// The leg's remote record brackets the scheduler (ADR 0046 §2.1). A remote
+	// it cannot read never stops the leg; only a guarded run's forbidden entry
+	// changes its exit (§5.1).
+	// An auto run's planned nodes create no run branch, so its guard notices
+	// never claim the branches or pull requests (the tool ceiling is the
+	// auto discriminator, as for serializedVerify above).
+	remote := beginRemoteLeg(ctx, runID, recorder, baseSHA, nil, flags.forbidRemoteChanges).withoutRunBranches(len(toolPolicies) > 0)
+	// An interrupt during the before snapshot ends the leg here, as one before
+	// any node started: the scheduler is never entered, the after snapshot is
+	// recorded interrupted and the record printed as on the normal path, so
+	// the user sees why nothing was compared, and the leg closes failed — an
+	// auto run's planning run_started is already on the stream, and the empty
+	// close above would leave it open.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		remote.end(ctx)
+		remote.print(os.Stdout)
+		closeLeg(leg, runfeed.OutcomeFailed)
+		return ctxErr
+	}
+	// A guarded leg names the parts it starts without (ADR 0046 §5.2).
+	remote.printLaunchNotice(os.Stdout)
+	// The after snapshot ends the leg, not the scheduler: an interrupt during
+	// it ends the leg interrupted (finish), so its run_finished waits for it.
+	runErr := remote.finish(ctx, hold, scheduler.Run(ctx, g, h, led))
 	// Cleanup runs on a fresh context: the run's own may already be cancelled
 	// (halt-on-fail, Ctrl-C), and a halted run is exactly when leftover
 	// worktrees still need tearing down.
@@ -1284,6 +1338,7 @@ func executeGraph(ctx context.Context, runID string, g *graph.Graph, nodeRunner 
 
 	fmt.Fprintln(os.Stdout)
 	led.Print(os.Stdout)
+	remote.print(os.Stdout)
 	// serializedVerify is also the discriminator for what a resume of this run
 	// needs, and not by coincidence: it is non-nil exactly when the tool ceiling
 	// is non-empty (what `resume` reads off snap.ToolPolicies to tell an auto
@@ -1322,7 +1377,7 @@ func executeGraph(ctx context.Context, runID string, g *graph.Graph, nodeRunner 
 // unresolved-fragment backstop. The rawSource-verbatim shortcut is only legal
 // for a document resolution never touched; with that, resume works on
 // fragment-free material by construction.
-func newRunRecorder(runID, graphSourcePath string, rawSource []byte, g *graph.Graph, fragmentsResolved bool, flags commonRunFlags, toolPolicies map[string]runner.ToolPolicy, planningCostUSD float64, goal *runstate.GoalRef, engine runfeed.Engine) (*runstate.SnapshotRecorder, error) {
+func newRunRecorder(runID, graphSourcePath string, rawSource []byte, g *graph.Graph, fragmentsResolved bool, flags commonRunFlags, toolPolicies map[string]runner.ToolPolicy, planningCostUSD float64, goal *runstate.GoalRef, engine runfeed.Engine, runBaseSHA string) (*runstate.SnapshotRecorder, error) {
 	graphJSON := rawSource
 	if fragmentsResolved || !json.Valid(rawSource) {
 		marshaled, err := json.Marshal(g)
@@ -1350,7 +1405,10 @@ func newRunRecorder(runID, graphSourcePath string, rawSource []byte, g *graph.Gr
 		Graph:           graphJSON,
 		Inputs:          map[string]string(flags.inputs),
 		ContinueOnFail:  flags.continueOnFail,
-		AutoApprove:     []string(flags.autoApprove),
+		// Stamps SchemaWithRemoteGuard when set, so an older binary refuses
+		// to resume the run rather than drop the guard (ADR 0046 §5.3).
+		ForbidRemoteChanges: flags.forbidRemoteChanges,
+		AutoApprove:         []string(flags.autoApprove),
 		// Recorded, not defaulted: a later `resume` must be able to put this run
 		// back under the mode it was launched in even if the binary's default has
 		// changed underneath it (see runstate.Snapshot.DefaultPermissionMode).
@@ -1362,6 +1420,7 @@ func newRunRecorder(runID, graphSourcePath string, rawSource []byte, g *graph.Gr
 		Interview:             flags.interviewRecord,
 		Baseline:              baselineRecord(flags.baselineSkipped),
 		VerifyPins:            flags.verifyPins.record(),
+		RunBaseSHA:            runBaseSHA,
 	}
 	return runstate.NewSnapshotRecorder(statePath, base), nil
 }
@@ -1643,7 +1702,7 @@ func noteCodexRuntimePolicy(w io.Writer, runtime runner.Runtime, g *graph.Graph,
 	// Named files, because the user's own graph is the thing at risk. Where the
 	// network node SITS is the part that decides what a failure costs, and it is
 	// not always the last node: apply-flags pushes from its first, merge-shepherd
-	// runs `gh` in all five of its model nodes and so fails at node 1 having done
+	// runs `gh` in all four of its model nodes and so fails at node 1 having done
 	// nothing at all.
 	fmt.Fprintln(w, "  No network: a sandboxed node cannot reach it — `gh`, `git push` and `git ls-remote` fail — so a graph halts at its FIRST node that publishes, wherever that sits.")
 	fmt.Fprintln(w, "    Last node: adr-driven-dev (finalize), and every user of graphs/fragments/pr-publish.yaml (self-dev, dev-review-pr, backlog-batch). First node: apply-flags (dev pushes before verify reads). Every node: merge-shepherd, which is `gh` end to end and fails at node 1 having done nothing.")

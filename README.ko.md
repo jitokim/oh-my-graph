@@ -8,7 +8,7 @@
 
 <h1 align="center">oh-my-graph</h1>
 
-<p align="center"><em>직접 쓴 그래프의 각 노드가, 이미 로그인해 둔 <code>claude</code> 또는 <code>codex</code> CLI 의 진짜 서브프로세스로 돕니다 — 당신의 설정, 당신의 스킬 그대로.</em></p>
+<p align="center"><em>목표만 주면 됩니다. 단계를 계획하고, 이미 로그인해 둔 <code>claude</code> 또는 <code>codex</code> CLI로 각 단계를 실행하며, 당신의 테스트 명령으로 결과를 확인할 수도 있습니다 — 아니면 그래프를 YAML로 직접 써도 됩니다.</em></p>
 
 <p align="center">
   <a href="https://github.com/jitokim/oh-my-graph/releases"><img src="https://img.shields.io/github/v/release/jitokim/oh-my-graph?include_prereleases&amp;label=release&amp;color=blue" alt="Latest release" /></a>
@@ -20,6 +20,20 @@
 <p align="center">
   <img src="assets/hero.png" alt="oh-my-graph" width="100%" />
 </p>
+
+```sh
+oh-my-graph auto "add a slugify() function to textutil.py, with unit tests" \
+  --verify-cmd 'sh verify.sh'
+```
+
+무슨 일이 일어나나 (아래 GIF가 바로 이 실행, v0.18.0):
+
+1. **계획.** 목표가 2단계 그래프가 됩니다: `impl`, 그다음 `check`. 어떤 단계든 실행되기 전에 플랜을 먼저 보여 줍니다.
+2. **실행.** 각 단계는 별도의 `claude` 세션이며, 기본적으로 당신의 설정과 MCP 서버로부터 격리되어 실행됩니다(`--accept-loaded-user-config`를 주면 그것들을 불러옵니다).
+3. **확인.** 엔진이 당신의 `verify.sh`를 직접 실행합니다. 시작 트리에서 한 번, 마지막 단계(`check`)에서 다시 한 번 실행하며, ledger는 어느 PASS가 그 스크립트로 검증된 것이고 어느 것이 exit code뿐인지 적습니다.
+4. **비용.** 이번 실행은 $0.28이며, 종량제 API key가 아니라 플랜 사용량에서 나갑니다.
+
+실행 중에 어떤 단계가 `verify.sh`를 고치면 검증이 실패합니다. 그 스크립트가 부르는 테스트는 고정되지 않습니다.
 
 > 노드 런타임이 API key가 아니라 — 직접 로그인한 `claude` 또는 `codex`
 > CLI인 graph-native 멀티 에이전트 오케스트레이터.
@@ -74,6 +88,12 @@ oh-my-graph auto "lint this repo and summarize the findings" --input repo=$PWD -
 # 명령을 직접 실행하고 exit code를 스스로 판정합니다. 시작 트리에서 먼저 한 번
 # 실행하고, 그때 이미 빨간색이면 exit 5(baseline red)로 끝냅니다:
 oh-my-graph auto "fix the failing test" --input repo=$PWD --verify-cmd 'go build ./...'
+
+# 원격을 건드리면 안 되는 목표: 엔진이 실행 구간마다 시작 전과 끝난 뒤 원격을 직접 읽습니다.
+# `auto`에서는 노드 자신의 push가 이 실행의 것으로 귀속되지 않아 보고만 되고, 새 remote는
+# 그 사이클의 run을 실패시키며, 마지막 사이클의 것이면 exit 6으로 끝납니다
+# (docs/LIMITATIONS.md). `resume`도 이 가드를 그대로 이어받습니다:
+oh-my-graph auto "fix the failing test, do not push" --input repo=$PWD --verify-cmd 'go build ./...' --forbid-remote-changes
 
 # 목표에 빠진 내용을 플래너에게 들려주기: 먼저 터미널에서 질문을 최대 다섯 개
 # 받습니다(기본은 꺼짐). 또는 검토하고 `run`할 그래프 파일로 끝낼 수도 있습니다:
@@ -141,7 +161,18 @@ in the graph's inputs list; it is bound anyway — did you mean "task"?`). `run`
 Codex는 `permission_mode: plan`을 read-only sandbox로, 일반 모드를
 `workspace-write`로, `bypassPermissions`를 `danger-full-access`로 매핑합니다.
 이 sandbox는 네트워크 경계이기도 해서, Codex 그래프는 push하거나 `gh`를
-호출하는 첫 번째 노드에서 멈춥니다.
+호출하는 첫 번째 노드에서 멈춥니다. `workspace-write`(또는 read-only) Codex 노드는
+커밋도 할 수 없습니다. 이 sandbox가 `.git`을 read-only로 두기 때문에, 그 노드의
+작업은 커밋되지 않은 채로 남습니다 ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
+다만 `workspace-write` 노드에서는 Go 빌드와 테스트가 동작합니다. 엔진이 GOCACHE와
+GOTMPDIR를 그 노드의 workspace 안으로 지정하기 때문입니다. 단, 로컬 서버를 띄우는
+테스트는 실패합니다. sandbox가 loopback bind까지 막기 때문이며, 그래서 planner는
+그런 테스트를 sandbox 밖에서 실행되는 `--verify-cmd`에 맡기라는 지시를 받습니다.
+`--verify-cmd`가 있으면 그런 테스트를 실행하는 done-list 명령도 그것에 맡겨집니다.
+어떤 노드도 그 명령을 실행하지 않으며, 최종 check도 그 명령 때문에 FAIL하지 않습니다.
+`--verify-cmd`가 없으면 그 명령은 최종 check를 `UNRUNNABLE:` 줄과 함께 FAIL로
+만들고, 그 응답은 `--verify-cmd`를 추가하라고 알려줍니다
+([docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
 Codex는 USD를 보고하지 않고 Claude의 `agent:` 선택자도 구현하지 않으므로,
 `agent:`와 `--max-goal-budget-usd`는 Codex run이 무언가를 쓰기 전에 거부합니다.
 노드의 `budget_usd`는 거부하지 않습니다. 묶을 USD가 없어 그저 적용될 수 없을
@@ -338,7 +369,7 @@ oh-my-graph는 자격 증명을 배포하지 않고, 인증을 프록시하지 �
 `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`가
 **삭제된** 상태로 시작합니다 — 선택한 CLI가 저장된 로그인 대신 API key를 쓰지
 않게 하기 위해서입니다. 이 scrub은 하나의
-공유 정책(`internal/childenv`)이며, 정책 자체와 네 개의 exec seam 각각에서 유닛
+공유 정책(`internal/childenv`)이며, 정책 자체와 다섯 개의 exec seam 각각에서 유닛
 테스트로 검증됩니다. oh-my-graph는 (OAuth를 비활성화하는) `--bare`를 절대 쓰지
 않고, Agent SDK도 절대 건드리지 않습니다. 전체 입장:
 [SECURITY.md](SECURITY.md).

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -208,6 +209,16 @@ type cliProtocol interface {
 	isLimitCause(cause string) bool
 }
 
+// childEnvPreparer is the protocol hook for a child that needs environment
+// entries beyond the scrubbed parent's. CLIRunner.Run calls it once, before the
+// first spawn attempt, and buildCmd sets what it returned over the parent's
+// values. Only codexProtocol implements it (the in-workspace Go cache of a
+// workspace-write node, #457); a protocol without it — claude — adds nothing,
+// so its child's environment is exactly the scrubbed parent one.
+type childEnvPreparer interface {
+	prepareChildEnv(NodeInvocation) ([]string, error)
+}
+
 // protocolOutput retains stdout for terminal decoding while publishing any
 // session-creation event as soon as its complete line arrives. The protocol,
 // not the scheduler, decides which line creates a session.
@@ -380,11 +391,49 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 func (r *CLIRunner) buildCmd(ctx context.Context, spec NodeInvocation) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, r.binary, r.buildArgs(spec)...)
 	cmd.Dir = spec.Cwd
-	cmd.Env = childenv.Scrub(r.environ())
+	cmd.Env = childenv.Scrub(setEnv(r.environ(), spec.childEnv))
 	setProcessGroup(cmd)
 	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	cmd.WaitDelay = waitDelay
 	return cmd
+}
+
+// prepareChildEnv asks the protocol for the entries its child needs beyond the
+// parent environment, preparing whatever they point at, and records them on
+// spec for buildCmd. A protocol that is no childEnvPreparer records nothing.
+func (r *CLIRunner) prepareChildEnv(spec *NodeInvocation) error {
+	preparer, ok := r.protocol.(childEnvPreparer)
+	if !ok {
+		return nil
+	}
+	entries, err := preparer.prepareChildEnv(*spec)
+	if err != nil {
+		return err
+	}
+	spec.childEnv = entries
+	return nil
+}
+
+// setEnv returns parent with each "KEY=value" in entries replacing any entry
+// for the same key, so a value the engine sets cannot be shadowed by the
+// operator's own. Keys compare without regard to case, as childenv.Scrub's do,
+// because a Windows child reads them that way. With no entries it returns
+// parent itself.
+func setEnv(parent, entries []string) []string {
+	if len(entries) == 0 {
+		return parent
+	}
+	out := make([]string, 0, len(parent)+len(entries))
+	for _, kv := range parent {
+		key, _, _ := strings.Cut(kv, "=")
+		if !slices.ContainsFunc(entries, func(entry string) bool {
+			name, _, _ := strings.Cut(entry, "=")
+			return strings.EqualFold(key, name)
+		}) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, entries...)
 }
 
 func (r *CLIRunner) buildArgs(spec NodeInvocation) []string {
@@ -408,6 +457,11 @@ func (r *CLIRunner) Run(ctx context.Context, spec NodeInvocation) (NodeOutcome, 
 		if spec.SessionStarted != nil {
 			spec.SessionStarted(id)
 		}
+	}
+	// Before anything is reported or spawned: a child that would run without
+	// the entries its protocol needs is not spawned at all.
+	if err := r.prepareChildEnv(&spec); err != nil {
+		return NodeOutcome{}, err
 	}
 	if id := r.protocol.prepareSession(&spec); id != "" {
 		reportSession(id)

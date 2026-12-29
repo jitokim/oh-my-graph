@@ -227,6 +227,28 @@ func TestAssessMaterial_UnknownCostIsNeverPresentedAsZero(t *testing.T) {
 	}
 }
 
+// A FAILED node's reply rides on NodeEvidence only so the goal loop can find
+// the UNRUNNABLE: marker in it (#333). It is not assessor material: a failed
+// reply reaches a human, never a model's prompt, so assessMaterial must not
+// render it — not even when it is the only text the node left.
+func TestAssessMaterial_NeverRendersAFailedReply(t *testing.T) {
+	const sentinel = "FAILED-REPLY-SENTINEL-7f3a9c"
+	got := assessMaterial(CycleEvidence{
+		RunID: "r1",
+		Nodes: []NodeEvidence{
+			{ID: "work", Verdict: "PASS", Artifact: "did the work"},
+			{ID: "check", Verdict: "FAIL", Detail: "check failed", Sink: true,
+				FailedReply: "FAIL\n" + sentinel + "\nUNRUNNABLE: sh scripts/x.sh\n"},
+		},
+	}, "nonce")
+	if strings.Contains(got, sentinel) || strings.Contains(got, "UNRUNNABLE:") {
+		t.Errorf("the failed reply reached the assessor's material:\n%s", got)
+	}
+	if !strings.Contains(got, "check failed") {
+		t.Errorf("the failed node's verdict detail is missing from the material:\n%s", got)
+	}
+}
+
 // The prompt is the whole feed: goal, run outcome, per-node verdicts with
 // detail and cost, artifact excerpts marked as data, and the previous cycle's
 // remaining — and nothing else reaches the assessor.
@@ -544,7 +566,8 @@ func TestAssess_TwoLongArtifactsAroundShortOneShareTheBudget(t *testing.T) {
 	if strings.Contains(captured.Prompt, "material cap reached") {
 		t.Error("no artifact should be omitted: the budget holds an excerpt of each")
 	}
-	artifactBytes := strings.Count(material, "w") + len("SHORT-ARTIFACT") + 2*len(fence.ExcerptMarker)
+	artifacts := material[strings.Index(material, "--- artifact of node"):]
+	artifactBytes := strings.Count(artifacts, "w") + len("SHORT-ARTIFACT") + 2*len(fence.ExcerptMarker)
 	if artifactBytes > maxAssessArtifactMaterial {
 		t.Errorf("artifact material totals %d bytes, over the %d cap", artifactBytes, maxAssessArtifactMaterial)
 	}

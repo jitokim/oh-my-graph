@@ -6,7 +6,7 @@
 
 <h1 align="center">oh-my-graph</h1>
 
-<p align="center"><em>Each node of a graph you write runs as a real subprocess of your own <code>claude</code> or <code>codex</code> CLI — your settings, your skills.</em></p>
+<p align="center"><em>Give it a goal. It plans the steps, runs each one with the <code>claude</code> or <code>codex</code> CLI you're already logged into, and can check the result with your own test command — or write the graph yourself in YAML.</em></p>
 
 <p align="center">
   <a href="https://github.com/jitokim/oh-my-graph/releases"><img src="https://img.shields.io/github/v/release/jitokim/oh-my-graph?include_prereleases&amp;label=release&amp;color=blue" alt="Latest release" /></a>
@@ -18,6 +18,20 @@
 <p align="center">
   <img src="assets/hero.png" alt="oh-my-graph" width="100%" />
 </p>
+
+```sh
+oh-my-graph auto "add a slugify() function to textutil.py, with unit tests" \
+  --verify-cmd 'sh verify.sh'
+```
+
+What happens (the GIF below is this exact run, v0.18.0):
+
+1. **Plan.** The goal becomes a 2-step graph: `impl`, then `check`. You see the plan before any step runs.
+2. **Run.** Each step is a separate `claude` session, isolated from your own settings and MCP servers by default (`--accept-loaded-user-config` loads them).
+3. **Check.** The engine runs your `verify.sh` itself, once on the starting tree and again at the last step (`check`), and the ledger says which PASS was verified by it and which was only an exit code.
+4. **Cost.** $0.28 for this run, from your plan allowance, not a metered API key.
+
+If a step edits `verify.sh` during the run, verification fails; the tests that script calls are not pinned.
 
 > Each node of a graph you write runs as a real subprocess of the `claude` or
 > `codex` CLI you already have logged in — so it starts inside your own
@@ -70,6 +84,12 @@ oh-my-graph auto "lint this repo and summarize the findings" --input repo=$PWD -
 # command at each sink of the plan and judges its exit code itself. It runs it
 # once on the starting tree first; already red there, it exits 5 (baseline red):
 oh-my-graph auto "fix the failing test" --input repo=$PWD --verify-cmd 'go build ./...'
+
+# A goal that must not touch the remote: the engine reads the remote before and
+# after each leg itself. In `auto` a node's own push is never attributable, so
+# it is only reported; a new remote fails that cycle's run, and exits 6 when it
+# is the final cycle's (docs/LIMITATIONS.md). `resume` keeps the guard:
+oh-my-graph auto "fix the failing test, do not push" --input repo=$PWD --verify-cmd 'go build ./...' --forbid-remote-changes
 
 # Let the planner hear what the goal left out: up to five questions on your
 # terminal first (off by default). Or end in a graph file you review and `run`:
@@ -145,7 +165,17 @@ gate, a `type: gate` node with its `depends_on`) and `run` that file.
 Codex maps `permission_mode: plan` to its read-only sandbox, ordinary modes to
 `workspace-write`, and `bypassPermissions` to `danger-full-access`. That sandbox
 is also a network boundary, so a Codex graph halts at its first node that
-pushes or calls `gh`. Codex does
+pushes or calls `gh`. A `workspace-write` (or read-only) Codex node cannot
+commit either, because that sandbox keeps `.git` read-only, so its work stays
+uncommitted ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)). Go builds and tests
+do work in a `workspace-write` node, because the engine sets GOCACHE and
+GOTMPDIR inside its workspace. A test that starts a local server does not,
+because the sandbox denies even loopback binds, so the planner is told to
+leave such tests to `--verify-cmd`, which runs outside the sandbox. With a
+`--verify-cmd`, a done-list command that runs them is left to it too: no node
+runs it, and the final check does not FAIL for it. With no `--verify-cmd`, it
+makes the final check FAIL with an `UNRUNNABLE:` line, and the reply tells you
+to add `--verify-cmd` ([docs/LIMITATIONS.md](docs/LIMITATIONS.md)). Codex does
 not report USD or implement Claude's `agent:` selector, so `agent:` and
 `--max-goal-budget-usd` are rejected before a Codex run spends anything; the
 ledger labels its USD cost `unknown` rather than inventing `$0`. A
@@ -341,7 +371,7 @@ To keep that guarantee real, every node subprocess starts from your environment
 with `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, and
 `CODEX_API_KEY` **deleted** — those can switch the selected CLI away from its
 saved login. The scrub is one shared policy
-(`internal/childenv`), unit-tested on its own and again at each of the four exec
+(`internal/childenv`), unit-tested on its own and again at each of the five exec
 seams; oh-my-graph never uses `--bare` (which disables OAuth) and never touches
 the Agent SDK. Full stance: [SECURITY.md](SECURITY.md).
 

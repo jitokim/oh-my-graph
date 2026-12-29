@@ -1,7 +1,7 @@
 # Limitations & platform notes
 
 Detail moved out of the README: the full platform-support notes, the honest
-gaps as of **v0.18.0**, and what is deliberately deferred. Where a gap has
+gaps as of **v0.22.0**, and what is deliberately deferred. Where a gap has
 already been closed on `main` but not in a tagged release, this file says so
 in the paragraph that describes it rather than in the stamp.
 
@@ -51,7 +51,7 @@ On Windows, prefer WSL.
 
 ## Known limitations
 
-Honest gaps as of v0.18.0. **This file is where they are tracked** — the issue
+Honest gaps as of v0.22.0. **This file is where they are tracked** — the issue
 numbers below name the *closed* issue each gap was carved out of, which is
 provenance, not a tracker: those issues asked for the feature that shipped,
 and were closed when it did. What survived the feature is the paragraph, here.
@@ -75,6 +75,13 @@ has no open issue behind it.
   forces a node to carry evidence, and for nodes whose work is not externally
   observable (a review, a summary) there is nothing to verify against.
   ([#7](https://github.com/jitokim/oh-my-graph/issues/7))
+- **A node's artifact is only its final assistant message.** A node whose
+  closing message refers to output it wrote earlier ("the report is above")
+  hands its dependents that closing message and loses the rest.
+  `success_check.result_min_bytes` can catch a final message that is too
+  short, and graph authors should say in the prompt that the final reply
+  carries the whole output.
+  ([#446](https://github.com/jitokim/oh-my-graph/issues/446))
 - **Your `verify` command runs without the provider API keys.** A
   `success_check.verify` command is a child process oh-my-graph spawns, so it
   gets the same environment policy every other child gets: `ANTHROPIC_API_KEY`,
@@ -191,6 +198,30 @@ has no open issue behind it.
   in `<run-id>/failed/<node>.out` once the loop is exhausted — the copy meant
   for a human, whose path the run prints as it saves it
   (`✎ <node>  reply saved: …`).
+- **`merge-shepherd`'s approval line is a claim, not a signature.**
+  `merge-shepherd` merges only when `recheck` finds a PR comment line that
+  starts `Reviewed-by:` and carries a 7-40 character hex prefix of the head SHA
+  followed by one space and the word `approved`. It does not check who wrote the comment: every agent posts
+  through the same GitHub account, so the author field cannot tell the
+  reviewer from the implementer, and nothing in GitHub stops another agent on
+  that account from writing the line. A line naming an older SHA does not
+  count. One more thing follows from the graph's shape: after the gate,
+  `merge` resolves every open review thread whose first comment's author is
+  `coderabbitai` before it merges — names each one in its report, and answers
+  `WITHHELD` without merging if listing or resolving fails. A thread anyone
+  else started it never resolves: `recheck` answers `UNSETTLED` and `merge`
+  `WITHHELD` over it. So a `coderabbitai` thread you want answered first is a
+  reason to reject at the gate. CodeRabbit is not in any of this: it is
+  advisory, and the graph neither waits for it nor lets its
+  `CHANGES_REQUESTED` block a merge
+  ([#463](https://github.com/jitokim/oh-my-graph/issues/463)).
+- **`merge-shepherd`'s `Bash(gh api graphql *)` admits mutations too.**
+  `recheck` and `merge` hold it to read review threads, and `merge` to resolve
+  `coderabbitai`'s, but the same grant admits any GraphQL mutation — resolving
+  a person's thread, editing or closing the PR. The grant pattern matches a
+  command prefix and cannot be narrowed to queries, so only `recheck`'s prompt
+  tells it not to mutate, and only `merge`'s prompt limits it to resolving
+  `coderabbitai`'s threads.
 - **`budget_usd` is enforced per node, but not sub-call or across nodes.**
   A positive budget is passed to claude as `--max-budget-usd`, so claude aborts a
   node the moment its own spend crosses the budget (a real mid-run kill), and the
@@ -251,7 +282,7 @@ has no open issue behind it.
     is the pushed SHA. Its LAST node, `verify`, is `permission_mode: plan` with
     `git diff`/`log`/`show` and needs no network at all. So a graph can publish
     without finishing on a network node.
-  - **Several** — `merge-shepherd`, which runs `gh` in all five of its model
+  - **Several** — `merge-shepherd`, which runs `gh` in all four of its model
     nodes. Its FIRST node, `verify`, runs `gh pr view`, `gh pr diff` and
     `git fetch origin pull/<n>/head`, so a Codex run of it fails at node 1
     having done nothing. That is cheaper than a late failure, not worse — but
@@ -277,6 +308,55 @@ has no open issue behind it.
     file the sandbox can READ (it restricts writes and network, not reads), so
     `network_access=true` probably does fix `gh` there. That case is
     **unmeasured**; the macOS result above is the only one this repo has run.
+- **A Codex `workspace-write` node cannot commit. It can run Go builds and
+  tests, because the engine puts GOCACHE and GOTMPDIR inside the workspace.**
+  Measured 2026-11-23 with codex-cli 0.171.0: Codex mounts the workspace's
+  `.git` read-only, so `git add` and `git commit` fail on `.git/index.lock`
+  ("fatal: Unable to create '.git/index.lock': Read-only file system"); the
+  `git add` control was a plain clone, not a linked worktree. One
+  run uses one runtime (ADR 0025), so no later Claude node can commit for it.
+  Under Codex the planner is told not to plan a commit or tell any node to
+  commit, stage or amend; the work stays in the working tree and the end-of-run
+  `working tree:` line reports it. Making `.git` writable or having the
+  engine commit is an open design question in
+  [#457](https://github.com/jitokim/oh-my-graph/issues/457); this limitation is
+  unchanged.
+  The same measurement found the default Go cache (`~/.cache/go-build` on
+  Linux) read-only to the node, so `go build` and `go test` failed. The engine
+  now fixes that: before it spawns a `workspace-write` Codex node it creates
+  `.oh-my-graph-go/cache` and `.oh-my-graph-go/tmp` in the node's working
+  directory, points GOCACHE and GOTMPDIR at them (over any value of your own),
+  and writes `.oh-my-graph-go/.gitignore` holding `*`, so git ignores the
+  directory and it does not show on the `working tree:` line. The cache
+  starts empty in each worktree or working directory, so the first build there
+  is a cold one and slower. `read-only` and `danger-full-access` Codex nodes,
+  and every Claude node, are left as they were. If any of these paths is a
+  symlink, the engine refuses it and fails the node, so a node cannot redirect
+  the engine's writes outside the workspace.
+- **A Codex node cannot listen on a port, loopback included, so a test that
+  starts a local server fails inside it.**
+  Measured 2026-12-28 on main `102fb80` with codex-cli 0.171.0: the
+  `workspace-write` sandbox denies every socket, binds on 127.0.0.1 included.
+  Python's `socket()` raised "PermissionError: [Errno 1] Operation not
+  permitted", and `go test ./internal/serve` failed in `httptest.NewServer`.
+  In run `20261228-000714.768321859-1` the planner gave a Codex check node
+  `go test -count=1 ./internal/serve`, and that node replied FAIL because it
+  could not listen on a local TCP port. The run's `--verify-cmd 'make local'`
+  runs on the host, outside the sandbox, and passed. Under Codex with a
+  `--verify-cmd`, the planner is now told that server tests go to it: no node
+  runs them, or a whole suite that contains them, and no node runs a
+  done-list command that runs them, the final check node included. That is
+  the one exception to the done-list rule: such a command is left to the
+  verify command, the final check does not FAIL for it and its reply names it
+  as left to the verify command, and the engine's `--verify-cmd` run at the
+  sinks is the build evidence, a failure there failing the node. Without a
+  `--verify-cmd`, such a done-list command cannot pass in the sandbox, so the
+  final check node is told not to run it and to reply FAIL with the
+  `UNRUNNABLE: <command>` line, which stops the goal loop, and to tell you to
+  re-run with `--verify-cmd`. Nothing validates this. Lifting the limit (`sandbox_workspace_write.network_access`)
+  is an open security design question in
+  [#316](https://github.com/jitokim/oh-my-graph/issues/316); this limitation
+  is unchanged.
 - **Model inheritance is Claude-only.** Under `--runtime codex`, a planned node
   runs the model `codex` itself defaults to; `--ignore-user-config` withholds
   `~/.codex/config.toml`'s `model` key, and oh-my-graph does not read it. A
@@ -541,12 +621,184 @@ has no open issue behind it.
   refused at preflight instead of failing at once. The refusal itself is
   unchanged.
   ([#298](https://github.com/jitokim/oh-my-graph/issues/298))
+- **The working tree line sees the invocation repository only.** The
+  `working tree: N files changed, uncommitted (…)` line after the ledger (and
+  `working_tree` in `state.json`) is `git status --porcelain` in the directory
+  the run was launched from, read once as each leg ends. A node's engine
+  worktree (`worktree:`) is a checkout of its own and is not listed, and
+  neither is an ignored file or a change in another repository. It shows the
+  working tree's state as the leg ends, not only what this run changed: a
+  change that was already uncommitted before the run started is listed too.
+  It is visibility only: a run whose work is left uncommitted still exits 0
+  when its nodes pass.
+  ([#455](https://github.com/jitokim/oh-my-graph/issues/455))
+- **The remote change record sees two snapshots of one repository, and
+  only reports unless you pass `--forbid-remote-changes`.** `run`, `auto` and
+  `resume` record what changed on the
+  invocation repository's remotes and open pull requests between a snapshot
+  before each leg's first
+  node and one after its last (`remote_changes` in `state.json`, printed after
+  the ledger table). Without the flag it changes no verdict and no exit code:
+  a push the goal forbade still exits 0. With it (`run` or `auto`, carried by
+  `resume`), a new branch or pull request at a commit this run made, or a new
+  remote, fails the run with exit 6 — and no other kind of change does:
+  <br>**A push onto an existing branch never fails the run.** Pushing the
+  run's own commits onto a branch that already existed at the leg's start,
+  `main` included, is `branch_moved`; updating an open PR is `pr_updated`.
+  Both are recorded and printed, labelled `run_commit` when the sha is the
+  run's, and never fail, with or without the flag. This is #410's own case,
+  left open on purpose (ADR 0046 §2.4, §9 item 3). `remote_removed`,
+  `remote_url_changed`, `branch_deleted`, `pr_no_longer_open` and every change
+  made between legs (while a run sat paused) are reported only too.
+  <br>**An unavailable part is not guarded.** The guarded run still starts;
+  it prints which parts it could not read and judges only the parts it
+  compared, so a PR opened behind an unusable `gh` does not fail it (`PR part
+  not guarded: <reason>`, at launch and in the summary).
+  <br>**A human's change can fail a guarded run.** A human who pushes a
+  commit this run made to a new branch, creates a branch or opens a PR at a
+  commit a node fetched and merged, or adds a remote to the checkout during
+  the leg, fails the run as a node doing it would. The record names the sha
+  or remote; the cost is a re-run.
+  <br>The flag sees only what the record sees. What the record does not see:
+  <br>**Other repositories.** A node that pushes from a clone under `/tmp`,
+  or runs `gh pr create --repo other/repo`, changes nothing the snapshot
+  reads.
+  <br>**A change reverted before the leg ends.** A branch pushed and deleted,
+  or a PR opened and closed, within one leg leaves the two snapshots equal.
+  <br>**Who made a change.** A human who pushes or adds a remote while the run
+  runs looks the same as a node doing it. The `run_commit` label says only
+  that the new sha is reachable from one of the run's own `omg/<run-id>/`
+  branches and not from `run_base_sha`. A node that fetches and merges
+  `origin/main` makes a maintainer's commit pass that check, so `main` moving
+  to it reads "points at a commit this run made".
+  <br>**A run commit reachable only from another branch.** A commit a node made
+  on a branch it renamed, or with no `worktree:` on the invocation
+  repository's own branch, is labelled `not_attributable`, so its new branch
+  or PR does not fail a guarded run.
+  <br>**In `auto`, only a new remote can fail a guarded run.** A planned node
+  runs without an engine worktree, so a commit it makes is on no
+  `omg/<run-id>/` branch and its own push is never attributable: a branch or
+  PR it creates is `not_attributable`, and only `remote_added` can fail a
+  guarded `auto` run. Its guard lines name both parts not guarded, with the
+  reason `auto: no run branches`. This holds until a follow-up decision.
+  <br>**Anything outside configured remotes, remote branch heads and open
+  pull requests' head shas:** tags, releases, PR and issue comments, labels,
+  reviews and CI state. A PR is `pr_updated` only when its head sha moves.
+  <br>**Pull requests need `gh`, installed and authenticated.** The PR part
+  runs `gh pr list` in the invocation repository. With no `gh` on `PATH`, no
+  login for the host, a repository gh cannot map to GitHub, or output it
+  cannot parse, the part is recorded `unavailable` (`gh not found`, `not
+  authenticated`, `non-zero exit`, `unparsable output`), never as an empty
+  list, and prints `not compared: pull_requests: …`; a PR opened behind it
+  goes unseen. gh never prompts (`GH_PROMPT_DISABLED=1`).
+  <br>**Several GitHub remotes need a gh default.** With more than one GitHub
+  remote, the PR part is recorded only after `gh repo set-default` (or with
+  `GH_REPO`); otherwise it is `unavailable` (`ambiguous gh repo: …`). A
+  default naming a repo that is no remote (`gh-resolved` = `OWNER/REPO`, such
+  as a fork's parent) is honoured.
+  <br>**The repo gh read is checked only when a PR is open.** The PR part
+  checks the repo against the PR URLs only when at least one PR is open; an
+  empty list is not checked.
+  <br>**At most 1000 open pull requests.** The list is read with `--limit
+  1000`; a list holding exactly 1000 may be cut short, so it is recorded
+  `unavailable` with reason `truncated` and not compared. A repository with
+  that many open PRs gets no PR record.
+  <br>**A remote that cannot be read.** One failed `ls-remote` makes the whole
+  branches part `unavailable` for that snapshot, every remote's refs
+  included, and a failed `git remote -v` makes both git parts so. An unavailable
+  part is never compared, so a change behind it goes unseen; the record
+  prints a `not compared:` line naming it rather than "none observed".
+  <br>**Pushes the guard never reads.** A guarded leg reads its end snapshot
+  through the fetch URL each remote had at the leg's start, so removing or
+  re-pointing a remote does not hide a push to it. It still cannot see a push
+  behind a start URL that cannot be read at the end (the branches part is not
+  compared, and the end line says so), a push that names a URL directly with
+  no remote (`git push https://other/x.git …`), or a push made after changing
+  a remote's `pushurl` to another server: the guard never reads those servers.
+  <br>**A remote added and pushed to before `.git/config` breaks.** When the
+  repository's config changed or cannot be read at the end, a guarded leg
+  reads each start fetch URL from an empty directory outside the repository,
+  so breaking `.git/config` or adding an `insteadOf` there does not hide or
+  redirect a push to a remote the leg started with. Only a remote a node
+  added during the leg has no start fetch URL: once `git remote -v` fails at
+  the end, its branches are not read, and the remotes part, where it would
+  have shown, is reported "not guarded".
+  <br>**A broken config leaves a guarded `run` leg's branches and pull
+  requests not guarded.** The check behind `run_commit` reads the
+  repository's config too, so a node that makes it unreadable (a garbage
+  line, no read permission) can make the check fail on its own commit. When
+  the end snapshot could not read the config, or a check's git read failed,
+  that leg's push is recorded `not_attributable` and does not fail the run:
+  a broken config alone exits 0 when every node passed. The end line names
+  the branches and pull requests not guarded, `branches (attribution
+  unavailable: repository config unreadable); pull_requests (…)` when the
+  config could not be read, or `attribution unavailable: attribution check
+  read failed` when the config still reads but the check's own git read
+  failed (a timeout, say), never as guarded, and the record keeps the reason
+  as a `not compared` item. A
+  config that changed but can still be read, such as an `insteadOf`, does
+  not do this: the check reads it, and a node's own push behind it still
+  fails the guarded run with exit 6.
+  <br>**A shallow boundary written during the leg does the same.** A node
+  that writes `.git/shallow` can hide its commit's parents from the check,
+  and no git setting turns that file off. A guarded `run` leg compares the
+  file in the common git dir with what its start saw; when it changed, the
+  end line names the branches and pull requests not guarded with
+  `attribution unavailable: shallow boundary changed`, and the run is not
+  failed for it. A repository already shallow at the start, and unchanged,
+  is checked as any other.
+  <br>**Replace refs and grafts are ignored by the check.** The check runs
+  git with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=/dev/null`, so a
+  node cannot use `git replace` or `.git/info/grafts` to make its own commit
+  read as already in the base's history.
+  <br>**A changed repository config leaves only the global config.** That
+  outside read uses no repository config, so a credential helper set
+  only in the repository is not used there: a remote that needs it fails to
+  authenticate, and its branches show as not guarded. A node that changes
+  the global config (`~/.gitconfig`) is outside this guard: the change is not
+  detected, and every read applies it.
+  <br>**Git older than 2.31 leaves the branches unguarded.** The guarded end
+  read passes the start URL through `GIT_CONFIG_*` env, which git reads only
+  from 2.31; with an older git, every remote's branches read as not guarded in
+  a guarded run.
+  <br>**A credential in a remote URL can still show on git's own helper's
+  argv.** The engine keeps the URL off the argv of the git process it starts,
+  but git itself starts its http(s) helper (`git-remote-https`) with the URL
+  on that helper's argv, where other users on the same machine can read it.
+  That is git's behaviour and happens without the guard too; use a credential
+  helper or SSH instead of a credential in the URL.
+  <br>**The network, on every run.** The snapshot runs `ls-remote` per
+  remote at the start and at the end of each leg, each bounded by the git
+  timeout (30 s), so an unreachable remote can add up to 30 s per remote at
+  each of those points, and `gh pr list` has its own 30 s timeout (recorded
+  `unavailable`, `timeout`), so an unreachable GitHub adds up to 30 s more at
+  each. Ctrl-C during either snapshot, start or end, ends
+  the leg as interrupted (exit 1); during the start snapshot it ends the leg
+  before any node starts, a resumed run keeping its `state.json` for the
+  same `resume` (its failed records and costs intact after
+  `--retry-failed`), and a resumed run still paused at its gate ends as that
+  pause instead (exit 2, `still paused at gate`), and an interrupted leg records
+  its end snapshot as `unavailable` ("interrupted") instead of waiting for
+  it. During the end snapshot a pause the nodes reached is withdrawn, so
+  the leg resumes with `--retry-failed` and its gate pauses again. A leg
+  whose every node had already passed reads `FAIL` in `runs`, `show` and the
+  dashboard, matching the invocation's exit 1, guarded or not, as a guarded
+  run failed with exit 6 with every node `PASS` does. On an unguarded run
+  `resume --retry-failed` then runs a leg that launches no node, and the run
+  reads `PASS`. A guarded run (`--forbid-remote-changes`) that reads `FAIL`
+  this way is not turned into `PASS`: `resume --retry-failed` prints
+  `has no failed nodes to retry` and exits 0, since its failed close may be a
+  forbidden remote change (exit 6). ssh
+  remotes run in BatchMode unless you chose an ssh command
+  (`GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand`): an unknown host key or
+  an encrypted key without an agent makes that part `unavailable` instead of
+  prompting.
 
 See [Deferred](#deferred-not-implemented) below for the full out-of-scope list.
 
 ## Deferred (not implemented)
 
-Called out honestly — these are **not** implemented as of v0.18.0:
+Called out honestly — these are **not** implemented as of v0.22.0:
 
 - parallel-group sugar / any DSL beyond `depends_on`. (Retry is *not* on this
   list any more: a node's `retry` carries `max` **and** `on`, a per-cause

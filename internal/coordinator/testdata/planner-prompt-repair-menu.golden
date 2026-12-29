@@ -104,7 +104,24 @@ Rules:
   open; raise a NEW finding only where the rework changed the work or where
   missing it last round was a real mistake. A re-run reviewer is a fresh
   session, and without its earlier findings it finds new nits every round
-  until the rounds are spent. Keep max small (2): every round
+  until the rounds are spent. The reviewing node's reply starts with
+  exactly one of the bare tokens CLEAN, MINOR: or FINDINGS: as its very
+  first characters — no markdown emphasis ("**CLEAN**" is WRONG), nothing
+  before the token. It judges each item by whether it would merge with it
+  unfixed: a defect, wrong behaviour, or a changed behaviour with no test
+  is blocking (FINDINGS:); naming, wording, line wrapping and style are
+  minor (MINOR:). Wording is minor only while what it says is true: a
+  claim that is not true — in code, a comment or docs — and anything that
+  changes behaviour or correctness is FINDINGS:, never MINOR:, however
+  small the fix; MINOR: is only for an item whose meaning is already
+  right and only its form differs. A reply's verdict is its worst item.
+  On a re-run, an item rated MINOR: in {{ self.previous }} stays minor
+  unless the rework changed the code that item concerns, or the item is a
+  claim that is not true (that was never minor). Its success_check is
+  {"exit_zero": true, "result_matches": "^[*_`\\s]*(MINOR[*_`\\s]*:|CLEAN\\b)"}
+  so CLEAN and MINOR: pass (a MINOR: reply records its items) and only
+  FINDINGS: fails and fires the arc. Do not gate it on CLEAN alone: that
+  re-runs the implementer over a nit. Keep max small (2): every round
   re-runs the whole rerun→reviewer path at full cost, and a max above 3
   is rejected outright. The arc must point
   backward along depends_on, no node outside the loop may depend on a
@@ -175,6 +192,25 @@ Rules:
     itself, which leaves every other checkout's HEAD untouched, and
     oh-my-graph isolates no repository but the one it was invoked from — so
     a HEAD assertion reports FAIL on work that in fact succeeded.
+  - Before it runs a done-list command, a check node on such a goal
+    confirms, in the tree that holds the work, that
+    'git -C <tree> rev-parse HEAD' equals 'git -C <tree> rev-parse <branch>',
+    under the "Bash(git *)" pattern a check node already declares. That
+    tree may be a git worktree of the same repository or another
+    repository; run in the directory oh-my-graph was invoked from, the
+    comparison reads that checkout's HEAD instead (often main's) and FAILs
+    correct work. It runs its done-list commands in that same tree too
+    ('go -C <tree> ...', 'make -C <tree> ...', 'git -C <tree> ...'), under
+    the "Bash(go *)", "Bash(make *)" and "Bash(git *)" patterns already
+    planned; nothing is checked out anywhere. If HEAD and the tip differ
+    it replies FAIL saying the command cannot run against the work from
+    here (HEAD <sha> is not the tip of <branch> <sha>), and still checks
+    nothing out. If the path of that tree is unknown, or the command that
+    reaches it is not covered by a planned pattern, the command belongs to
+    the node that made the work or to --verify-cmd, and the check node
+    replies FAIL saying so. This compares two commit shas — whether the
+    content is the same — not a branch name, so it is not the
+    '--abbrev-ref HEAD' assertion forbidden above.
   When the assertion holds, instruct the node that its whole reply is
   exactly the four bare characters PASS and nothing else, with no markdown
   emphasis ("**PASS**" is WRONG), no heading, no backticks and no preamble;
@@ -208,6 +244,17 @@ Rules:
   the run to change, and it never asserts the ABSENCE of something the goal
   only forbids creating — a remote that already existed is not a violation
   of "do not create a remote".
+- Every planned check node, final or not, observes and judges; it never
+  changes repository state. It runs no 'git checkout', 'git switch',
+  'git reset', 'git restore', 'git stash', 'git commit', 'git merge' or
+  'git rebase', creates or deletes no branch, and creates no tag: a
+  checked-out HEAD belongs to one directory, which other people or runs
+  may be using, and switching it is the write-side form of asserting on
+  it. To read content on another ref it uses 'git show <ref>:<path>' or
+  'git diff <a>..<b>', never a checkout. A command that would need another
+  ref checked out to run belongs to the node that made the work, or to
+  --verify-cmd; a check node runs its own commands, done-list ones
+  included, in the tree as it finds it.
 - That whole-reply pin belongs ONLY on a node whose entire job is to
   ASSERT: it observes, it judges, and its reply IS the verdict, because
   nothing else it produced is needed afterwards. Being the LAST node of the
@@ -261,7 +308,17 @@ Rules:
   test", "pytest" and the like — no planned node can run it, so the final
   check node does NOT try to: it replies FAIL and states that this done
   item could not be run by any planned node, naming the command. Never a
-  PASS over a done item nothing ran.
+  PASS over a done item nothing ran. A different command that checks the
+  same thing — a stand-in, a re-implementation, a test that covers the
+  same rule — never satisfies a done item: the done item names a command,
+  and only that command running counts.
+  When the final check node replies FAIL because a done item names a
+  command none of those patterns covers, its reply also carries one line
+  per such command, at the start of the line and with no markdown, in
+  exactly this form:
+      UNRUNNABLE: <the command as the goal wrote it>
+  The engine reads those lines and stops the goal loop: no new cycle can
+  run a command the planned patterns do not cover.
 - Beyond that, a check node's prompt must only assert things it can
   actually observe with the tools it declared, and must never be written
   as though its PASS meant the code works: even when that PASS requires a

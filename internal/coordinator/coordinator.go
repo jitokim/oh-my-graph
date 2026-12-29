@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -323,10 +324,11 @@ type Coordinator struct {
 	// WithoutReuse: no scan, no menu in the planner prompt, and reuse:
 	// refused by its disposition case exactly as when nothing is admitted.
 	reuseOff bool
-	// startCommit is the commit the goal started from, set via
-	// WithStartCommit. Empty means unknown, and the planner prompt is then
-	// byte-identical to one built without the option.
-	startCommit string
+	// startCommit (WithStartCommit) is the commit the goal started from. Empty
+	// means unknown: the prompt is byte-identical to one built without it.
+	startCommit         string
+	forbidRemoteChanges bool // ADR 0046 §5.2 — see WithForbidRemoteChanges (forbidremote.go)
+	codexRuntime        bool // #457 — see WithCodexRuntime (codexruntime.go)
 }
 
 // Option configures a Coordinator at construction.
@@ -604,8 +606,11 @@ func (c *Coordinator) plan(ctx context.Context, goal string, inputKeys []string,
 }
 
 // plannerPromptFor renders one planning attempt's base prompt: the planner
-// instruction for the goal, plus the goal loop's continuation section when a
-// previous cycle left work remaining.
+// instruction for the goal, then suffix (forbidRemoteSuffix's sentence and
+// codexRuntimeSuffix's, each or both empty), then the goal loop's
+// continuation section when a previous cycle left work remaining. It is the
+// one place that continuation is fenced, with or without a suffix, so a
+// suffix only ever adds its own text ahead of it.
 //
 // verifyCommand is the --verify-cmd text exactly as the engine will run it,
 // empty when none was supplied. It travels through to plannerPrompt because it
@@ -617,11 +622,12 @@ func (c *Coordinator) plan(ctx context.Context, goal string, inputKeys []string,
 // reason: it is the menu this base shows, and every attempt built from the
 // base is judged against it. startCommit travels the same way, so every cycle
 // and every repair measures scope from the same commit (WithStartCommit).
-func plannerPromptFor(goal string, inputKeys []string, remaining string, verifyCommand string, offered []ReuseEntry, startCommit string) (string, error) {
+func plannerPromptFor(goal string, inputKeys []string, remaining string, verifyCommand string, offered []ReuseEntry, startCommit string, suffix string) (string, error) {
 	prompt, err := plannerPrompt(goal, inputKeys, verifyCommand, offered, startCommit)
 	if err != nil {
 		return "", err
 	}
+	prompt += suffix
 	if remaining == "" {
 		return prompt, nil
 	}
@@ -1092,6 +1098,8 @@ func toolName(rule string) string {
 //     (validatePlannedNodeVerify);
 //   - no planned node may set description, gate or not
 //     (validatePlannedNodeDescription, #346);
+//   - no planned node whose prompt asks for both PASS and FAIL may leave
+//     success_check.result_matches empty (validatePlannedNodeVerdictPin, #470);
 //   - no planned node may set agent (validatePlannedNodeAgent);
 //   - no planned node may set worktree (validatePlannedNodeWorktree);
 //   - no planned node may declare a feedback max above
@@ -1278,6 +1286,7 @@ func plannedNodeRefusals(node graph.Node, declared []string, offered []ReuseEntr
 	add(validatePlannedNodeCwd(node))
 	add(validatePlannedNodeVerify(node))
 	add(validatePlannedNodeDescription(node))
+	add(validatePlannedNodeVerdictPin(node))
 	add(validatePlannedNodeAgent(node))
 	add(validatePlannedNodeWorktree(node))
 	add(validatePlannedNodeFeedback(node))
@@ -1795,6 +1804,38 @@ func validatePlannedNodeDescription(node graph.Node) *PlanError {
 	}
 }
 
+// verdictTokenPattern finds a bare, uppercase PASS or FAIL as a whole word.
+var verdictTokenPattern = regexp.MustCompile(`\b(PASS|FAIL)\b`)
+
+// validatePlannedNodeVerdictPin refuses a planned node whose prompt asks for a
+// PASS-or-FAIL verdict while its success_check declares no result_matches
+// (#470). Nothing reads such a reply: the node answers FAIL, exits 0, and the
+// engine records a pass. The planner prompt already hands out the pin — the
+// whole-reply plannedVerdictPattern for a check node, a prefix verdict for one
+// that must keep a report — and this is the half that was prose only.
+//
+// Both tokens are required, case-sensitive and as whole words, because that is
+// what a verdict prompt reads like ("reply PASS ... otherwise FAIL"); one token
+// alone, or "pass" in prose, is not a verdict request. A node citing reuse:
+// carries no prompt of its own here (a prompt beside reuse: is refused), so it
+// is judged on the shape's prompt after the splice, by checkSplicedNodes —
+// every shipped shape that asks for both tokens already declares the pin.
+func validatePlannedNodeVerdictPin(node graph.Node) *PlanError {
+	if node.SuccessCheck.ResultMatches != "" {
+		return nil
+	}
+	tokens := map[string]bool{}
+	for _, token := range verdictTokenPattern.FindAllString(node.Prompt, -1) {
+		tokens[token] = true
+	}
+	if !tokens["PASS"] || !tokens["FAIL"] {
+		return nil
+	}
+	return &PlanError{
+		Reason: fmt.Sprintf("planned node %q asks for PASS or FAIL with no result_matches; give it \"exit_zero\": true and the whole-reply pin, or the prefix verdict if it keeps a report", node.ID),
+	}
+}
+
 // validatePlannedNodeID rejects a planned node whose id carries a '/'. That
 // separator is the namespace a multi-node fragment splice mints
 // (`<using-id>/<internal-id>`, ADR 0027), and it is minted by the SPLICER
@@ -2184,6 +2225,7 @@ func plannerPrompt(goal string, inputKeys []string, verifyCommand string, offere
 		finalCheck,
 		strings.Join(plannerRetryCauses, ", "),
 		menu,
+		strconv.Quote(plannedReviewGatingPattern),
 	)
 	if startCommit != "" {
 		prompt += fmt.Sprintf(plannerStartCommitTemplate, startCommit)
@@ -2203,11 +2245,13 @@ func plannerPrompt(goal string, inputKeys []string, verifyCommand string, offere
 // command exists, and a reply carrying anything besides the verdict fails it.
 //
 // The with-command spelling also carries the verify command's exact text and
-// tells the planner (#392): no node runs that command (the engine already
-// does, once, after the final node), a node that changes code runs only the
-// tests for what it changed and never the whole suite, and a whole-suite
-// command the goal's done list names that is NOT the verify command is run
-// once by the final check node, whose PASS then requires it to exit 0. The
+// tells the planner (#392): no node runs that command (the engine runs it at
+// each sink node, which with the single final check node is once, after that
+// node), a node that changes code runs only the tests for what it changed and
+// never the whole suite, and any command the goal's done list names that is
+// NOT the verify command (#333: a script, a linter or a single-package test as
+// much as a whole suite) is run once by the final check node, whose PASS then
+// requires it to exit 0. The
 // verify command is not assumed to be the whole suite: a narrow one ("sh
 // v.sh", "go test ./internal/x/...") would otherwise leave a done-list
 // "make local" run by nobody.
@@ -2250,9 +2294,11 @@ func finalCheckWithoutVerifyCommand() string {
 // own, so a command cannot read as prompt prose or close the paragraph early,
 // and its % signs are doubled because the result is still the format string
 // plannerPrompt hands the verdict pattern and the reporting pointer to.
-// The final check node runs a done-list suite only when one of
-// plannedBashPatterns covers it, and otherwise replies FAIL naming it — the
-// rule doneListCommandRule spells for both paragraphs.
+// It requires a single sink, the final check node, because the engine runs
+// the verify command at every sink (attachVerifyCommand, #396).
+// The final check node runs a done-list command of any kind (#333) only
+// when one of plannedBashPatterns covers it, and otherwise replies FAIL
+// naming it — the rule doneListCommandRule spells for both paragraphs.
 func finalCheckWithVerifyCommand(command string) string {
 	quoted := strings.ReplaceAll(strconv.Quote(command), "%", "%%")
 	return `- oh-my-graph itself runs an independent build verification after the final
@@ -2266,19 +2312,37 @@ func finalCheckWithVerifyCommand(command string) string {
   what it can observe with the tools it declared, and its PASS is a
   statement about those specific checks and nothing wider.
 - No planned node runs that verify command itself, even when the goal text
-  names it: the engine runs it once after the final node, outside every node.
+  names it: the engine runs it at each sink node, outside every node, which
+  with the single final check node below means once, after that node.
+- The graph ends in exactly ONE sink, the final check node, so every other
+  node is an ancestor of it: the engine runs the verify command at every
+  sink node, so a second sink runs the whole suite again.
 - A node that changes code never runs the project's whole suite — that is,
   not "make local", "make test", "make check", "go test ./..." or similar.
   It runs only the tests for what it changed (for Go, the changed packages,
   e.g. "go test ./internal/x/..."), with the matching Bash pattern in its
   allowed_tools.
-- If the goal's done list names a whole-suite command ("make local", "make
-  test", "make check", "go test ./..." or similar) that is NOT the verify
+- If the goal's done list names any command that is NOT the verify
   command shown above, character for character, the engine's run does not
-  cover it.` + doneListCommandRule() + `  If the named command IS that verify command, the same
+  cover it. That holds for every such command, not only a whole suite
+  ("make local", "go test ./..."): a script ("sh check.sh"), a linter
+  ("go vet ./...") and a single-package test ("go test ./internal/x/...")
+  count too.` + doneListCommandRule() + `  If the named command IS that verify command, the same
   exact text, no node runs it — the engine's run covers it.
 ` + branchEvidenceRule
 }
+
+// unrunnableDoneItemMarker opens each line of a final check node's FAIL reply
+// that names a done-list command no plannedBashPatterns entry covers (#333).
+// doneListCommandRule renders it into the prompt, and RunGoal scans the sinks
+// for it — only a sink whose verdict is FAIL, and only the reply it left in
+// failed/<node-id>.out (NodeEvidence.FailedReply, which neither the assessor
+// nor any other node ever sees), never an artifact: a command no planned node
+// can run cannot be fixed by another cycle, so the loop stops with
+// StopUnrunnableDoneItem. The spelling is handoff.UnrunnableDoneItemMarker's,
+// because handoff.PersistFailure copies these lines to the front of that file
+// and must match the same text the prompt asks for and the scan looks for.
+const unrunnableDoneItemMarker = handoff.UnrunnableDoneItemMarker
 
 // doneListCommandRule is the done-list half both final-check spellings share
 // (#392, #399): it names plannedBashPatterns — never a retyped list — and says
@@ -2297,7 +2361,17 @@ func doneListCommandRule() string {
   test", "pytest" and the like — no planned node can run it, so the final
   check node does NOT try to: it replies FAIL and states that this done
   item could not be run by any planned node, naming the command. Never a
-  PASS over a done item nothing ran.
+  PASS over a done item nothing ran. A different command that checks the
+  same thing — a stand-in, a re-implementation, a test that covers the
+  same rule — never satisfies a done item: the done item names a command,
+  and only that command running counts.
+  When the final check node replies FAIL because a done item names a
+  command none of those patterns covers, its reply also carries one line
+  per such command, at the start of the line and with no markdown, in
+  exactly this form:
+      ` + unrunnableDoneItemMarker + ` <the command as the goal wrote it>
+  The engine reads those lines and stops the goal loop: no new cycle can
+  run a command the planned patterns do not cover.
 `
 }
 
@@ -2347,7 +2421,27 @@ func plannedBashPatterns() []string {
 // carries the scope rule every planned check node shares — it asserts only
 // what this run's own nodes produce, never the absence of what the goal only
 // forbids creating — and the verdict clause says a forbidden action is the
-// operator's next step, never a reason to reply FAIL.
+// operator's next step, never a reason to reply FAIL. Beside it sits the
+// write-side rule (#427): a check node changes no repository state. A planner
+// once told a final check node to 'git checkout' a branch, which moves HEAD in
+// a checkout other people or runs may be using; the rule names the read-only
+// spellings ('git show <ref>:<path>', 'git diff <a>..<b>') it uses instead.
+// Running in the tree as it finds it is only right when that tree's HEAD IS
+// the work: a doing node in its own worktree, or one that switched back to
+// main, leaves a done-list command PASSing on main's tree. So on a branch goal
+// the check node first compares, in the tree that holds the work,
+// 'git -C <tree> rev-parse HEAD' with 'git -C <tree> rev-parse <branch>' — two
+// commit shas, not the branch-name assertion forbidden above — and replies
+// FAIL, still checking nothing out, if they differ. That tree may be a git
+// worktree of the same repository or another repository; run in the
+// invocation directory instead, the comparison reads that checkout's HEAD
+// (often main's) and FAILs correct work. The done-list commands run in the
+// same tree ('go -C <tree> ...', 'make -C <tree> ...', 'git -C <tree> ...'),
+// already covered by the Bash(go *), Bash(make *) and Bash(git *) patterns, so
+// nothing is checked out anywhere. When the tree's path is unknown, or the
+// command that reaches it is not covered by a planned pattern, the command
+// belongs to the node that made the work or to --verify-cmd, and the check
+// node's FAIL reason says so.
 //
 // Its closing rule names WHICH node may carry the whole-reply pin, which every
 // earlier spelling assumed and never said. The paragraph speaks of "the final
@@ -2394,6 +2488,25 @@ const branchEvidenceRule = `- If the goal involves creating a branch or committi
     itself, which leaves every other checkout's HEAD untouched, and
     oh-my-graph isolates no repository but the one it was invoked from — so
     a HEAD assertion reports FAIL on work that in fact succeeded.
+  - Before it runs a done-list command, a check node on such a goal
+    confirms, in the tree that holds the work, that
+    'git -C <tree> rev-parse HEAD' equals 'git -C <tree> rev-parse <branch>',
+    under the "Bash(git *)" pattern a check node already declares. That
+    tree may be a git worktree of the same repository or another
+    repository; run in the directory oh-my-graph was invoked from, the
+    comparison reads that checkout's HEAD instead (often main's) and FAILs
+    correct work. It runs its done-list commands in that same tree too
+    ('go -C <tree> ...', 'make -C <tree> ...', 'git -C <tree> ...'), under
+    the "Bash(go *)", "Bash(make *)" and "Bash(git *)" patterns already
+    planned; nothing is checked out anywhere. If HEAD and the tip differ
+    it replies FAIL saying the command cannot run against the work from
+    here (HEAD <sha> is not the tip of <branch> <sha>), and still checks
+    nothing out. If the path of that tree is unknown, or the command that
+    reaches it is not covered by a planned pattern, the command belongs to
+    the node that made the work or to --verify-cmd, and the check node
+    replies FAIL saying so. This compares two commit shas — whether the
+    content is the same — not a branch name, so it is not the
+    '--abbrev-ref HEAD' assertion forbidden above.
   When the assertion holds, instruct the node that its whole reply is
   exactly the four bare characters PASS and nothing else, with no markdown
   emphasis ("**PASS**" is WRONG), no heading, no backticks and no preamble;
@@ -2427,6 +2540,17 @@ const branchEvidenceRule = `- If the goal involves creating a branch or committi
   the run to change, and it never asserts the ABSENCE of something the goal
   only forbids creating — a remote that already existed is not a violation
   of "do not create a remote".
+- Every planned check node, final or not, observes and judges; it never
+  changes repository state. It runs no 'git checkout', 'git switch',
+  'git reset', 'git restore', 'git stash', 'git commit', 'git merge' or
+  'git rebase', creates or deletes no branch, and creates no tag: a
+  checked-out HEAD belongs to one directory, which other people or runs
+  may be using, and switching it is the write-side form of asserting on
+  it. To read content on another ref it uses 'git show <ref>:<path>' or
+  'git diff <a>..<b>', never a checkout. A command that would need another
+  ref checked out to run belongs to the node that made the work, or to
+  --verify-cmd; a check node runs its own commands, done-list ones
+  included, in the tree as it finds it.
 - That whole-reply pin belongs ONLY on a node whose entire job is to
   ASSERT: it observes, it judges, and its reply IS the verdict, because
   nothing else it produced is needed afterwards. Being the LAST node of the
@@ -2498,6 +2622,17 @@ const branchEvidenceRule = `- If the goal involves creating a branch or committi
 // literal the planner must copy is "^[*_`\\s]*PASS[*_`\\s]*$" — one place to
 // get right, and Quote gets it right.
 const plannedVerdictPattern = "^[*_`\\s]*PASS[*_`\\s]*$"
+
+// plannedReviewGatingPattern is the verdict regex the planner is told to give a
+// node that declares a feedback arc: the GATING pattern the shipped review
+// fragments document (ADR 0043, graphs/fragments/review-style.yaml), which
+// accepts CLEAN and MINOR: and fails only FINDINGS:, so a cosmetic finding is
+// recorded instead of buying a whole round (#288). It is a prefix pattern, not
+// a whole-reply pin, because the reply goes on to list its items.
+// TestPlannedReviewGatingPatternMatchesReviewFragments holds it byte-identical
+// to the fragments' spelling. Like plannedVerdictPattern it reaches the
+// planner through strconv.Quote.
+const plannedReviewGatingPattern = "^[*_`\\s]*(MINOR[*_`\\s]*:|CLEAN\\b)"
 
 const plannerPromptTemplate = `You are the planning coordinator for oh-my-graph, an orchestrator that runs
 each node of a DAG through its selected model CLI.
@@ -2577,7 +2712,24 @@ prose before or after:
   open; raise a NEW finding only where the rework changed the work or where
   missing it last round was a real mistake. A re-run reviewer is a fresh
   session, and without its earlier findings it finds new nits every round
-  until the rounds are spent. Keep max small (2): every round
+  until the rounds are spent. The reviewing node's reply starts with
+  exactly one of the bare tokens CLEAN, MINOR: or FINDINGS: as its very
+  first characters — no markdown emphasis ("**CLEAN**" is WRONG), nothing
+  before the token. It judges each item by whether it would merge with it
+  unfixed: a defect, wrong behaviour, or a changed behaviour with no test
+  is blocking (FINDINGS:); naming, wording, line wrapping and style are
+  minor (MINOR:). Wording is minor only while what it says is true: a
+  claim that is not true — in code, a comment or docs — and anything that
+  changes behaviour or correctness is FINDINGS:, never MINOR:, however
+  small the fix; MINOR: is only for an item whose meaning is already
+  right and only its form differs. A reply's verdict is its worst item.
+  On a re-run, an item rated MINOR: in {{ self.previous }} stays minor
+  unless the rework changed the code that item concerns, or the item is a
+  claim that is not true (that was never minor). Its success_check is
+  {"exit_zero": true, "result_matches": %[7]s}
+  so CLEAN and MINOR: pass (a MINOR: reply records its items) and only
+  FINDINGS: fails and fires the arc. Do not gate it on CLEAN alone: that
+  re-runs the implementer over a nit. Keep max small (2): every round
   re-runs the whole rerun→reviewer path at full cost, and a max above 3
   is rejected outright. The arc must point
   backward along depends_on, no node outside the loop may depend on a

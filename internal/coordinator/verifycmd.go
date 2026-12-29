@@ -274,7 +274,13 @@ func attachVerification(g *graph.Graph, v VerifyCommand) (*graph.Graph, []byte, 
 }
 
 // InjectedVerifyNodes is the set of node ids whose verifications a run must
-// execute one at a time — schedule.Options.SerializedVerifyNodes.
+// execute one at a time — schedule.Options.SerializedVerifyNodes — and that
+// still run, as evidence only, when the node's reply missed result_matches —
+// schedule.Options.VerifyOnResultMismatchNodes (#468). Both legs of an auto
+// run pass it to both options. The second is safe only because every
+// verification in the set is the user's own --verify-cmd, attached by trusted
+// code: a hand-written graph's verify may act (gated-dev's review writes the
+// approval ref), so result_matches keeps gating it there.
 //
 // It reads the GRAPH rather than a Plan's VerifyAttachments so both legs of a
 // run can ask the same question with the same answer: a fresh leg holds a Plan,

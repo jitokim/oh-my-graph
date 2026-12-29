@@ -10,11 +10,12 @@ reviews:
   # high-confidence blockers. chill was too quiet — clean-looking PRs got a
   # bare "no actionable comments" even when there was worth flagging.
   profile: "assertive"
-  # Config half of a merge gate: CodeRabbit submits a formal "Request changes"
-  # review on actionable findings and only approves once the PR is clean. This
-  # becomes actual enforcement only when main gets a branch-protection rule
-  # requiring CodeRabbit's approving review (GitHub Pro on a private repo, or a
-  # public repo).
+  # CodeRabbit submits a formal "Request changes" review on actionable findings
+  # and only approves once the PR is clean. That review is advisory, not a
+  # merge condition: main does not require it, and graphs/merge-shepherd.yaml
+  # never waits for it, ignores CodeRabbit's check-rollup entry, and lets its
+  # "Request changes" block nothing (#463). A PR merges on an approval line,
+  # green CI and resolved threads — see CONTRIBUTING.md.
   request_changes_workflow: true
   high_level_summary: true
   poem: false

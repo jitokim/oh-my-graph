@@ -367,7 +367,7 @@ func TestRun_ClassifiesCodexUsageLimitFromTheRecordedStream(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := writeStub(t, "#!/bin/sh\ncat <<'JSON'\n"+strings.Join(tc.stream, "\n")+"\nJSON\nexit "+strconv.Itoa(tc.exit)+"\n")
 			r := NewCLIRunner(RuntimeCodex, WithBinary(stub))
-			outcome, err := r.Run(context.Background(), NodeInvocation{Prompt: testPrompt, PermissionMode: "dontAsk"})
+			outcome, err := r.Run(context.Background(), NodeInvocation{Prompt: testPrompt, Cwd: t.TempDir(), PermissionMode: "dontAsk"})
 			if err != nil {
 				t.Fatalf("a parseable codex stream is an outcome, not a Run error: %v", err)
 			}

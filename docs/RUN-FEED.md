@@ -87,8 +87,14 @@ artifact: a feedback arc's payload is written to
 down (ADR 0010, ADR 0020). Artifacts are the flat ones.
 
 `failed/<node-id>.out` holds the words of a node that failed, bounded at
-256 KiB with any cut announced in the file, and is part of this contract:
-`Handoff.FailedOutputPath` computes it, a `resume --retry-failed` leg re-reads
+256 KiB with any cut announced in the file, and is part of this contract.
+When the reply has lines opening with `UNRUNNABLE:` (a final check naming a
+done-list command no planned node can run, #333), copies of those lines —
+whole lines, at most 4 KiB — come first in the file, followed by a
+`… oh-my-graph copied the lines above from the reply below …` line and then
+the reply itself, so the copies survive any cut; they count toward the
+256 KiB, and a reply with none has no such block.
+`Handoff.FailedOutputPath` computes the path, a `resume --retry-failed` leg re-reads
 it to quote a `judged` failure back into the retry, and a consumer may read it
 for the analysis the ledger's capped `detail` does not carry. Its existence is
 a claim about *this* node's *last* outcome and is kept true in both directions:
@@ -154,7 +160,7 @@ files answer complementary questions:
 | Answers | "where is the run *now*?" (resume reads this) | "what *happened*, in order, live?" |
 | Write discipline | temp file + fsync + rename after every node | one `write` + fsync per line |
 | Reader pattern | re-read the whole file | `tail -f` / seek to last offset |
-| Version field | top-level `schema` (source of truth: `internal/runstate.Schema`, currently **3**; **4** — `runstate.SchemaWithConventions` — on a run launched with `auto --conventions`) | per-event `schema` (source of truth: `internal/runfeed.Schema`, currently **3**) |
+| Version field | top-level `schema` (source of truth: `internal/runstate.Schema`, currently **3**; **4** — `runstate.SchemaWithConventions` — on a run launched with `auto --conventions`; **5** — `runstate.SchemaWithRemoteGuard` — on a run launched with `--forbid-remote-changes`, with or without conventions) | per-event `schema` (source of truth: `internal/runfeed.Schema`, currently **3**) |
 
 The two files version independently — a snapshot format change does not bump
 the event schema, and vice versa.
@@ -169,7 +175,8 @@ Top-level fields: `schema`, `run_id`, `runtime` (`"claude"` or `"codex"`),
 `planning_cost_usd`, `planning_cost_unknown`, `planning_usage`,
 `graph_source_path`, `graph_sha256`,
 `graph` (the normalized DAG as re-parseable JSON), `inputs`,
-`continue_on_fail`, `auto_approve` (a `run --auto-approve` launch only: the gate
+`continue_on_fail`, `forbid_remote_changes` (a `--forbid-remote-changes`
+launch only — see the remote change record below), `auto_approve` (a `run --auto-approve` launch only: the gate
 ids the operator pre-approved at launch, in argv order; the approvals
 themselves sit in `gate.decisions` like any other, and the `gate_approved`
 event's `ts` says when), `tool_policies` (auto runs only — see below), `goal` (iterated auto
@@ -177,6 +184,8 @@ runs only — see "Goal cycles" below), `build_evidence` (auto-mode launches onl
 — see below), `baseline` (`auto --no-baseline` launches only — see below),
 `conventions` (`auto --conventions` launches only — see below),
 `verify_pins` (`auto --verify-cmd` launches only — see below),
+`run_base_sha` and `remote_changes` (the remote change record — see below),
+`working_tree` (a leg that ended with uncommitted changes only — see below),
 `nodes` (map of node id →
 terminal record: `verdict`, `session_id`, `cost_usd`, `cost_unknown`, `usage`
 (`input_tokens`, `cached_input_tokens`, `output_tokens`,
@@ -227,8 +236,10 @@ before you print it, and any reset time stays inside it, unparsed; and `at`,
 when the pause was taken, after in-flight siblings drained. It records the
 **pause**, not the nodes: a limited node is still recorded nowhere in `nodes`,
 so `resume --retry-failed` re-launches it. The scheduler writes it once, at the
-end of the leg that hit the limit, and a resumed leg's first snapshot write
-clears it, since that leg's recorder is seeded without it — the lifecycle of
+end of the leg that hit the limit, and a resumed leg clears it in the write
+that follows its before remote snapshot, kept if a Ctrl-C interrupts that
+snapshot or that write fails (the leg then ends before any node starts, still
+paused, resumable by the same command) — the lifecycle of
 `gate.paused_at`. A leg that pauses on a limit and at a gate holds both
 records, and each is cleared by the leg that runs past it. Its write is
 non-fatal (a warning on the progress output), so a limit-paused run may lack
@@ -259,7 +270,11 @@ from the marker, which the command could print — and absent when the whole
 output was kept. The record is that of
 the attempt the node's verdict came from, so a retried node shows its final
 attempt. It is absent on a node with no verify, on gates and feedback-loop
-markers, and on a node whose final attempt failed before its verify ran. It
+markers, and on a node whose final attempt failed before its verify ran.
+An `auto` sink whose reply missed `result_matches` is the exception
+([#468](https://github.com/jitokim/oh-my-graph/issues/468)): its
+`--verify-cmd` still runs, as evidence only, so the node is a
+`result_matches` FAIL that carries the build's record. It
 is an **additive optional block and the schema stays 3**; `resume` carries it
 forward unchanged. No event carries it; the feed schema is unchanged.
 
@@ -343,6 +358,134 @@ run as it resumes any of its own, pinning nothing — it cannot misread the
 record, only not enforce it — and drops the key if it rewrites the snapshot, so
 a later leg of this build has no pins to check either. No event carries it; the
 feed schema is unchanged.
+
+`remote_changes` is the remote change record
+([#410](https://github.com/jitokim/oh-my-graph/issues/410)): what the engine
+observed changing on the invocation repository's remotes and open pull
+requests while the run ran.
+Without `forbid_remote_changes` it is a report: nothing reads it to decide
+anything, and no exit code or verdict depends on it. `run`, `auto` and `resume` write it on every leg; it is
+absent only on a run that predates it. A leg's `run_finished` comes after its
+`after` snapshot, and a Ctrl-C during that snapshot closes the leg `"failed"`,
+with any pause its nodes reached withdrawn from `state.json`. The record holds:
+
+- `legs`, one per leg in order, each with `before` (a snapshot taken before
+  the leg's first node), `after` (taken when its last node ended; absent on a
+  leg that has not ended) and `changes` (the diff of the two; absent with
+  `after`).
+- `between_legs` (omitted when empty), one per resumed leg: `from_leg` and
+  `to_leg` (1-based indexes into `legs`) and `changes`, the diff of the
+  earlier leg's `after` against the later leg's `before` — what changed while
+  no leg ran. Its entries are always `not_attributable`. The indexes count
+  recorded legs, not the run's: resuming a run whose `state.json` predates
+  the record starts `legs` at that resumed leg, so its "leg 1" is the first
+  leg recorded, and the printed "between leg 1 and leg 2" counts the same way.
+
+A snapshot has three parts, each with `status` `"observed"` or
+`"unavailable"` and, when unavailable, `reason`: `remotes` (`configured`:
+`name`, `fetch_url`, `push_url` from `git remote -v`), `branches` (`refs`:
+`remote`, `branch`, `sha` from `git ls-remote --heads` per remote) and
+`pull_requests` (`open`: `number`, `head_ref_name`, `head_ref_oid` from `gh
+pr list --state open --limit 1000`, sorted by number; when unavailable also
+`detail`, gh's own words, redacted; and, both omitted when empty, `repo`, the
+GitHub repo gh was expected to read as `host/owner/name`, and `repo_source`,
+how it was worked out: `GH_REPO`, `gh default` or `single GitHub remote`).
+`repo` and `repo_source` are set whenever an expected repo was worked out,
+whatever gh then answered, so an unavailable part can carry them.
+`pull_requests`' reason is one of `gh not found`, `not authenticated`,
+`non-zero exit`, `timeout`, `canceled`, `unparsable output`, `truncated`
+(exactly 1000 open PRs, so more may exist), `ambiguous gh repo: more than
+one GitHub remote and no gh default (run gh repo set-default)`, `ambiguous gh
+repo: more than one remote is gh's default`, `gh repo unknown: the remotes
+could not be read`, `gh repo unknown: gh's default repo could not be read
+from git config`, `gh repo unknown: GH_REPO is not [HOST/]OWNER/REPO`, `gh repo
+unknown: no GitHub remote (set GH_REPO or add a GitHub remote)` (in these six
+gh was not asked), `gh read another repo: expected <host/owner/name>, got
+<host/owner/name>` (a PR's url named another repo)
+or, on an interrupted `after`, `interrupted`. The key is absent from a
+snapshot written before the part existed; a diff against one reports
+`pull_requests` as `not_compared`, reason `… not recorded`. Two parts that
+both record a `repo` and name different ones are `not_compared` too, reason
+`different repos: before <repo>, after <repo>`. The part, `repo` and
+`repo_source` included, is additive like the rest of the record: the state
+schema stays 3, no event carries it and the feed schema (3) is unchanged. An
+empty observed list is an observed "none"; an unavailable part is never
+treated as empty. `branches` is unavailable as a whole when any one remote's
+`ls-remote` failed, with every failing remote in the reason. Credentials in a
+URL, and in a reason that quotes one, are replaced with `***`.
+
+A `changes` object always spells out three arrays: `observed` (the parts
+compared, i.e. observed on both sides), `entries` and `not_compared` (`part`,
+`remote` when it names one remote's refs, `reason`). An entry has `kind` —
+`remote_added`, `remote_removed`, `remote_url_changed`, `branch_created`,
+`branch_moved`, `branch_deleted`, `pr_opened`, `pr_updated` (head sha moved)
+or `pr_no_longer_open` — `remote` (absent on the PR kinds), and as the kind
+needs `branch`, `pr_number`, `head_ref_name`, `old_sha`/`new_sha` (a PR's
+head shas) and `old_fetch_url`/`new_fetch_url`/`old_push_url`/
+`new_push_url`. Its `attribution` is `run_commit` when a `branch_created`,
+`branch_moved`, `pr_opened` or `pr_updated` entry's new sha is a commit
+reachable from
+one of the run's own `omg/<run-id>/` branches and not from `run_base_sha`,
+and `not_attributable` otherwise. `run_commit` says the sha is the run's, not
+that the run moved the ref.
+
+`run_base_sha` is the invocation repository's `HEAD` when the run's first leg
+started: the commit that attribution excludes, carried unchanged by `resume`.
+It is absent when the run started outside a repository, and then no entry is
+attributed.
+
+Both are **additive optional fields and the schema stays 3**: an older binary
+that ignores them loses the report and runs the rest of the run as this one
+does. No event carries them; the feed schema is unchanged.
+
+`working_tree` is the invocation repository's working tree as the run's last
+leg to end left it ([#455](https://github.com/jitokim/oh-my-graph/issues/455)),
+read with `git status --porcelain=v1 -z --untracked-files=all` in the same
+repository the remote change record reads: `changed`, the number of paths, and
+`paths`, every path that status lists — tracked files modified, added, deleted
+or renamed (a rename by its new path), and untracked files not ignored —
+relative to the repository root and sorted. `run`, `auto` and `resume` replace
+it at each leg's end. It is absent when that tree was clean, when git could not
+read it, and on a leg interrupted before its end. It is a report: nothing reads
+it to decide anything, and no verdict, node status or exit code depends on it.
+An **additive optional field; the schema stays 3**, no event carries it and the
+feed schema is unchanged.
+
+The same record prints one line after the ledger table, after the remote
+change record, when `changed` is above zero — `working tree: 1 file changed,
+uncommitted (<paths>)` for one path, `working tree: <N> files changed,
+uncommitted (<paths>)` otherwise, `<paths>` being the first five joined by `, `
+and followed by `, …` when there are more. A clean tree prints no line. `show
+<run-id>` prints the same line below its table from the recorded field, never
+from the tree as it is now.
+
+`forbid_remote_changes` is `true` on a run launched with `run` or `auto
+--forbid-remote-changes` (ADR 0046) and absent otherwise; `resume` reads it,
+so every leg of the run is guarded. On a guarded run, a leg whose own
+`changes` hold a forbidden entry — a `branch_created` or `pr_opened` whose
+`attribution` is `run_commit`, or a `remote_added`; never any other kind and
+never a `between_legs` entry — exits 6 and closes with `run_finished` outcome
+`"failed"`, a pause its nodes reached withdrawn from `state.json` as for a
+Ctrl-C during the after snapshot. On a `run` leg whose commit check could not
+run — the repository's config could not be read by the leg's after, or a
+check's own git read failed — the leg's `changes` add a `not_compared` item
+for each of `branches` and `pull_requests` in `observed`, reason `attribution
+unavailable: repository config unreadable` when the config could not be
+read, or `attribution unavailable: attribution check read failed` for any
+other failure of the check's own git read (a timeout, say); when the shallow
+file in the common git dir changed during the leg, the reason is
+`attribution unavailable: shallow boundary changed`. The entries keep the
+attribution the check answered, nothing more is forbidden, and the run's end
+line names those parts not guarded with the reason; no field is added. A run a forbidden
+entry failed derives `FAIL` even with every node `PASS`: a closed leg whose
+outcome is `"failed"` reads `FAIL` before the node count is looked at, guarded
+or not, so an unguarded leg an interrupt closed `"failed"` during its after
+remote snapshot derives `FAIL` too (#434). **A snapshot carrying the flag is stamped `schema:
+5`**, the second conditional stamp, conventions or not: the flag alone would be
+additive, and an older binary would drop it and finish the run unguarded, so
+the bump makes that binary refuse it by name. An unguarded snapshot keeps 3
+(4 with conventions), and this build reads 3, 4 and 5. No event carries the
+flag and no event type is added; the feed schema stays 3.
 
 `conventions` records the operator's `auto --conventions` files (ADR 0041):
 `staged_sha256`, the SHA-256 of the run directory's `conventions.md` — the
@@ -575,8 +718,8 @@ write leaves its event on the stream and its `⚠` on the progress feed.
 | `node_passed` | `node_id`, `verdict` (`"PASS"`), `cost_usd`, `cost_unknown`, `usage`, `reported_cost_usd` *(optional)*, `session_id`, `retries`, `detail`, `provenance` *(optional)* | A node reaches a terminal PASS (including an approved gate). `provenance` says **how** — see below. |
 | `node_failed` | `node_id`, `verdict` (`"FAIL"`), `cost_usd`, `cost_unknown`, `usage`, `reported_cost_usd` *(optional)*, `session_id`, `retries`, `detail` | A node reaches a terminal FAIL (any check, the verifier, its budget, the runner, or a rejected gate). |
 | `node_retried` | `node_id`, `retries` (1-based retry ordinal), `session_id`, `round`, `cost_usd`, `cost_unknown`, `usage`, `compound_shell_rule` *(optional)* | A retry attempt begins after a failed one — or a feedback arc fires (ADR 0010): the declarer's non-final judgment failure re-arms its loop body, with `round` the 1-based round now beginning, `retries` 0, no `session_id` (the re-run's ids arrive on its own `node_started`s), and a `detail` of the form `feedback round 1/2: re-running impl → review`. That feedback form carries the completed declarer attempt's accounting because no terminal event is emitted for it. |
-| `run_finished` | `outcome` (`"passed"` \| `"failed"` \| `"paused"`), `detail`, `cost_usd`, `cost_unknown`, `usage` *(optional)* | The leg ends — every launch settled. A plan rejected before a graph exists carries the paid planner call's accounting here. A gate pause is `"paused"`, not `"failed"`. A subscription session-limit pause (ADR 0009) is also `"paused"`, distinguished by a `detail` naming the limited node(s) and the CLI's own limit message (an additive field — no schema bump; absent on every other outcome). The limited nodes carry **no** terminal node event: they are un-run, not FAILED, and re-run on `resume --retry-failed`. |
-| `gate_paused` | `node_id` | *(schema 2)* A gate node decided to pause: no new work launches, in-flight siblings drain, and the leg closes with outcome `"paused"`. `node_id` is the gate a resume must decide. |
+| `run_finished` | `outcome` (`"passed"` \| `"failed"` \| `"paused"`), `detail`, `cost_usd`, `cost_unknown`, `usage` *(optional)* | The leg ends — every launch settled. A plan rejected before a graph exists carries the paid planner call's accounting here. A gate pause is `"paused"`, not `"failed"` — except when a Ctrl-C lands during the leg's after remote snapshot, or a `--forbid-remote-changes` leg observed a forbidden remote change (exit 6), either of which closes even a paused or all-passed leg `"failed"` (see `gate_paused`). A subscription session-limit pause (ADR 0009) is also `"paused"`, distinguished by a `detail` naming the limited node(s) and the CLI's own limit message (an additive field — no schema bump; absent on every other outcome). The limited nodes carry **no** terminal node event: they are un-run, not FAILED, and re-run on `resume --retry-failed`. |
+| `gate_paused` | `node_id` | *(schema 2)* A gate node decided to pause: no new work launches, in-flight siblings drain, and the leg closes with outcome `"paused"`. `node_id` is the gate a resume must decide. The exceptions ([#410](https://github.com/jitokim/oh-my-graph/issues/410)): a Ctrl-C during the leg's after remote snapshot, or a forbidden remote change on a `--forbid-remote-changes` leg, closes it `"failed"` instead, with `gate.paused_at` empty in `state.json`; that gate is then not one a resume decides, and it pauses again when `resume --retry-failed` reaches it. The `gate_paused` line stays in the feed, so a node event can say the gate paused under a leg that closed `"failed"`. |
 | `gate_approved` | `node_id` | *(schema 2)* A gate decision of approve was applied — a resumed leg replaying `--approve`, or any leg reaching a gate `run --auto-approve` pre-approved at launch; the gate's terminal `node_passed` follows. |
 | `gate_rejected` | `node_id` | *(schema 2)* A gate decision of reject was applied (a resumed leg replaying `--reject`); the gate's terminal `node_failed` follows and its subtree is pruned. |
 
@@ -632,7 +775,12 @@ from (the same field, and the same never-sum rule, as in `state.json`),
 `usage` carries input/cached-input/output/reasoning-output token
 counts, `session_id` is the selected runtime's session/thread, and `detail`
 is the same short note the run ledger records (the failure cause on a FAIL;
-the retry/budget note, possibly empty, on a PASS). The producer caps the
+the retry/budget note, possibly empty, on a PASS). Which `success_check`
+predicate failed is recorded only inside that text, never as a field of its
+own, in `state.json` or here: the cause reads `node "<id>" failed
+success_check <predicate>: <detail>`, so a too-short reply is `node "report"
+failed success_check result_min_bytes: result is 51 bytes, below the minimum
+of 200`. The reply itself is never quoted. The producer caps the
 *cause* text at one shared bound (240 runes, keeping the tail), so a line
 stays tailable even when the underlying error was arbitrarily long. That bound
 is not a hard bound on the field: a body node inside a feedback loop gets its
@@ -653,7 +801,7 @@ totals zero dollars for work that was paid for. A gate spawns no subprocess, so 
 | `provenance` | the PASS was reached by |
 |---|---|
 | `verified` | a `success_check.verify` command the ENGINE ran and whose exit code — and `output_matches`, when declared — it judged. |
-| `self-reported` | `result_matches` — the node emitted the right words. Nothing outside the node observed anything. |
+| `self-reported` | `result_matches` or `result_min_bytes` — the node emitted the right words, or enough bytes of them. Nothing outside the node observed anything. |
 | `exit-only` | a subprocess ran and exited 0, with no predicate over what it did. |
 | `approved` | a human approved a `type: gate` node — no subprocess, and the strongest provenance in the set. |
 
@@ -718,7 +866,16 @@ emitted the moment the gate decides to pause — in-flight siblings drain
 `run_finished` (outcome `"paused"`). If several gates evaluate concurrently,
 each pausing gate emits its own `gate_paused`; the gate the run is actually
 resumable at is the one `state.json` records in `gate.paused_at` (the first
-to pause).
+to pause). The exceptions are a Ctrl-C during the leg's after remote
+snapshot and a forbidden remote change on a `--forbid-remote-changes` leg
+([#410](https://github.com/jitokim/oh-my-graph/issues/410)): the leg
+then closes with `run_finished` outcome `"failed"`, not `"paused"`, and
+`gate.paused_at` is empty, so no gate is resumable by a decision — the gate
+that emitted `gate_paused` is un-run and pauses again when
+`resume --retry-failed` reaches it. Its `gate_paused` line is not withdrawn
+(the feed is append-only), so a consumer that derives a node's state from its
+last event — the dashboard card among them — still shows that gate as paused
+under a leg that closed `"failed"`; the leg's `run_finished` is the authority.
 
 ### Guarantees
 

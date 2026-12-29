@@ -266,6 +266,27 @@ token usage; the last completed `agent_message` is the node result. A
 `--skip-git-repo-check` preserves the graph contract that a node `cwd` may be a
 non-git directory; oh-my-graph already chooses that directory explicitly.
 
+A `workspace-write` node's sandbox makes everything outside the workspace
+read-only, Go's default build cache and temp dir included, so Go could not build
+or test there (#457). Before spawning one, the runner creates
+`<cwd>/.oh-my-graph-go/cache` and `<cwd>/.oh-my-graph-go/tmp` (with `<cwd>` made
+absolute) and a `.oh-my-graph-go/.gitignore` holding `*`, then sets `GOCACHE`
+and `GOTMPDIR` to those directories over the operator's values
+(`codexProtocol.prepareChildEnv`, set by `CLIRunner.buildCmd` before the
+`childenv.Scrub` every child goes through). It creates them through an
+`os.Root` on the working directory, one level at a time, and refuses any of the
+four paths that is a symlink (even one pointing inside the workspace) or the
+wrong kind of file; a `.gitignore` already holding `*` is left as it is, and
+one holding anything else is removed and created afresh, never written through.
+Two nodes may prepare the same working directory at once: a create that finds
+its path already made is re-checked once, and a real directory or a regular
+`.gitignore` holding `*` is accepted.
+It writes nothing under `.git` and spawns nothing to do it. If it cannot, the
+node fails naming the path and is not spawned. A `read-only` or
+`danger-full-access` node, and every Claude node, gets no such entry and no
+directory. The cache starts empty in every working directory. The `--sandbox` value is unchanged, so `.git` stays read-only and a
+Codex node still cannot commit.
+
 The sandbox is a NETWORK boundary as well as a filesystem one: under
 `workspace-write` a node cannot reach the network (measured 2026-08-14,
 `gh api rate_limit` → "error connecting to api.github.com", `git ls-remote` →
@@ -277,11 +298,28 @@ the failure costs** — the shipped graphs cover all three shapes:
 |---|---|---|
 | last node | `adr-driven-dev` (`finalize`), `gated-dev` (its inline `pr`), every user of `graphs/fragments/pr-publish.yaml` (`self-dev`, `dev-review-pr`, `backlog-batch` ×2) | all the work, then fails on that node |
 | first node | `apply-flags` (`dev` applies, commits and pushes; `verify` is `permission_mode: plan` and reads only) | fails immediately, having done nothing |
-| several | `merge-shepherd` — `gh` in all five model nodes, starting with `verify`'s `gh pr view`/`gh pr diff`/`git fetch` | fails at node 1, having done nothing |
+| several | `merge-shepherd` — `gh` in all four model nodes, starting with `verify`'s `gh pr view`/`gh pr diff`/`git fetch` | fails at node 1, having done nothing |
 
 So "does the work and then fails" is only the last-node case. A graph can also
 publish from a node that is not its last (`apply-flags`), which is why the
 disclosure names positions rather than a list of "graphs that publish".
+The boundary covers loopback too: a `workspace-write` node cannot bind
+127.0.0.1 (measured 2026-12-28, codex-cli 0.171.0), so a test that starts a
+local server fails inside it, and under Codex the planner is told to leave
+such tests to `--verify-cmd`, which runs on the host (#316). The paragraph
+has two spellings, picked by whether the run has a `--verify-cmd`
+(`codexRuntimeSuffix`). With one, server tests go there and no node runs
+them; a done-list command that runs them is run by no planned node either,
+the final check node included, even where a planned Bash pattern covers it.
+It is left to the verify command: the final check does not FAIL for it and
+its reply names it as left there, since the engine runs `--verify-cmd` at the
+sink and a failure there fails the node. That is the single Codex exception
+to `doneListCommandRule` (below), which otherwise never lets a different
+command satisfy a done item. Without one, such a done-list command is one no
+planned node can run, so the final check node does not run it: it replies
+FAIL with the `unrunnableDoneItemMarker` line of the done-list rule, which
+stops the goal loop, and tells the user to re-run with `--verify-cmd` —
+never a PASS over it.
 
 Two remedies exist, both per node rather than per run, and both are the user's
 call rather than something oh-my-graph selects: `permission_mode:
@@ -1068,7 +1106,8 @@ auto-branch bug). `worktree: <name>` is the root fix:
 neither a claude invocation nor an evidence command, so it gets its own seam
 in `internal/worktree`: a `Provider` interface (`Acquire(ctx, name) (path,
 error)`, idempotent per name), with `GitManager` (prod — the third of the
-program's exactly four process-spawning objects (ADR 0006 added the fourth),
+program's exactly five process-spawning objects (ADR 0006 added the fourth,
+ADR 0046 the fifth),
 env-scrubbed via
 `internal/childenv` because `git worktree add` fires the repo's own hooks),
 `RefusingProvider` (the `schedule.Options.Worktrees` default: a forgotten
@@ -1077,14 +1116,333 @@ path stays spawn-free in CI). Cleanup is deliberately not on the interface:
 the Scheduler only asks where a node runs; teardown is the CLI's job against
 the concrete `GitManager`. See ADR 0005.
 
+## Remote change record — what changed on the remote during a run (#410)
+
+A node holding `Bash(git *)` can push a branch or add a remote, and no check
+node is asked to notice. The engine records it itself, outside any model, as
+a report: without `--forbid-remote-changes` the record changes no verdict, no
+exit code and no run status, and nothing in the engine reads it to decide
+anything. With the flag, a forbidden entry fails the run with exit 6 (the
+guard, below). A Ctrl-C while a snapshot is taken is the interrupt's doing,
+not the record's: it ends the leg interrupted, below.
+
+**Timing: two snapshots per leg.** `run`, `auto` and `resume` take a *before*
+snapshot of the **invocation repository** (the one the command was started
+in, where worktrees come from) after the leg's `state.json` exists and
+before `scheduler.Run` starts its first node, and an *after* snapshot when
+`scheduler.Run` returns — whatever it returned, a pause or a halt included,
+on a context of its own that only the run's interrupt cancels — before
+worktree cleanup. Every leg takes its own
+*before*, a resumed one included. A resumed leg also diffs the previous leg's
+*after* against its own *before* into the `between_legs` set: what changed
+while no leg ran, recorded and never attributed.
+
+**A snapshot** has three parts, each `observed` or `unavailable` with the
+reason: the configured **remotes** (`git remote -v`: name, fetch and push
+URL), the remote **branches** (`git ls-remote --heads` per remote: branch
+and sha) and the open **pull requests** (below). An unavailable part is never
+treated as empty and never compared.
+The branches part is all or nothing: if any one remote's `ls-remote` fails,
+the whole part is unavailable, every failing remote named, since a list
+missing one remote would compare as that remote's branches all deleted.
+Credentials in URLs and reasons are replaced with `***` before they are
+recorded. Reading never stops the run: a failure, a timeout or "not a git
+repository" becomes an unavailable part. `ls-remote` reads the network on
+every run, each git command bounded by the 30 s git timeout, so one
+unreachable remote can add up to 30 s at the start and at the end of each
+leg. Ctrl-C cuts that short: Ctrl-C during either snapshot, *before* or
+*after*, ends the leg as interrupted, as an interrupt during a node does —
+exit 1, no pause hint, and `run_finished` `"failed"` once the leg has a
+`run_started`. One during the *before* snapshot ends the leg there, before
+any node starts — so only an `auto` run, whose planning `run_started` is
+already written, gets that `run_finished`, while a `run` or resumed leg
+writes neither event — and on a resumed leg
+leaves the run paused as it was, resumable by the same `resume --approve
+<gate>`. A resumed leg so interrupted while its run is paused at a gate —
+`resume --approve` or `--reject`, or `--retry-failed` of a run paused at one
+— ends as that pause instead (#433): exit 2, matching the `PAUSED` the run
+reads, its first line `interrupted before the approval was saved; still
+paused at gate <id> (<description>)` (`the rejection`, `the retry`), then
+its record, then the gate pause's `Paused at gate … Resume with:` hint. A
+leg whose run is paused at no gate still exits 1 — one interrupted after
+its approval was saved included, which reads `FAIL`, and `runs list` and
+`show` point it at `resume <run> --retry-failed`, never `--approve`; once a leg is
+interrupted its *after* snapshot is not taken, or is cut short, and is
+recorded with all three parts unavailable, reason `interrupted`, the record
+printed either way. A leg's `run_finished` is therefore written after its
+*after* snapshot, not when `scheduler.Run` returns, and an interrupt there
+overrides the pause or pass the scheduler reached: a gate or session-limit
+pause is withdrawn from `state.json` — the leg resumes with
+`--retry-failed`, its gate pausing again when reached — and the run reads
+`FAIL`. So does a leg whose every node had already passed: `state.json` holds
+them all `PASS`, but the closed leg's `"failed"` outcome answers before the
+node count, so the run reads `FAIL`, matching its exit 1, guarded or not
+(ADR 0023 §2.6 holds; pinned by
+`TestExitCode_AgreesWithTheStatusWhenAnInterruptLandsOnAPassedLegsAfterSnapshot`,
+#434). Such a run has nothing left to launch, so on an unguarded run
+`resume --retry-failed` opens a leg that launches no node and closes
+`"passed"`, and the run then reads `PASS`, matching that exit 0.
+
+**Pull requests.** The third part is read through `remote.PRLister`,
+whose production implementation is the fifth exec seam,
+`internal/remote.GHRunner`: one fixed, read-only `gh pr list --state open
+--limit 1000 --json number,headRefName,headRefOid,url`, run in the invocation
+repository (so the PRs whose base is its GitHub repo), on the scrubbed
+environment plus `GH_PROMPT_DISABLED=1`, under its own 30 s timeout
+(`ghTimeout`). `GH_TOKEN` survives the scrub, so gh reads as the operator;
+no model text reaches the argv. Each PR records only `number`,
+`head_ref_name` and `head_ref_oid`; `url` is read, redacted, to check the
+repo and never recorded, and `updatedAt`, the title and the rest are
+dropped at parse, so a comment, a label or a review never reads as a change.
+The part is `unavailable` with a short, stable reason — `gh not found`,
+`not authenticated` (gh's exit 4 or its `gh auth login` advice), `non-zero
+exit`, `timeout`, `canceled`, `unparsable output` (a PR with no `url`
+included) — and gh's own words, redacted and cut to one line, in `detail`.
+
+*Which repo gh reads.* With two GitHub remotes and no default, `gh pr list`
+does not fail: it lists one of them, and the snapshot would record that
+repo's PRs as this one's. So before gh is asked the snapshot works out the
+expected repo (host, owner/name and source), by the first rule that applies:
+`GH_REPO` in gh's (scrubbed) environment, source `GH_REPO`; else the GitHub
+remote `gh repo set-default` marked (`remote.<name>.gh-resolved`, read with
+`git config` through `GitManager`): `base` is that remote's own repo,
+`OWNER/REPO` that repo on the remote's host (a related repo that is no remote,
+such as a fork's parent), any other value no default; source `gh default`; else
+the one distinct GitHub repo among the remotes' fetch URLs (host and owner/name
+compared case-insensitively), source `single GitHub remote`. A GitHub remote is
+one on `GH_HOST` when that is set, else on `github.com` or a `*.ghe.com` host;
+a host in `GH_REPO` wins over `GH_HOST`, and with neither the host is
+`github.com`. When the repo cannot be told the part is `unavailable` and gh is
+not asked: `ambiguous gh repo: more than one GitHub remote and no gh default
+(run gh repo set-default)`, `ambiguous gh repo: more than one remote is gh's
+default`, `gh repo unknown: the remotes could not be read` (the remotes part
+failed and no `GH_REPO`), `gh repo unknown: gh's default repo could not be read
+from git config`, `gh repo unknown: GH_REPO is not [HOST/]OWNER/REPO`, or `gh
+repo unknown: no GitHub remote (set GH_REPO or add a GitHub remote)`. When gh
+answers with at least one PR and an expected
+repo was worked out, each PR's `url` (`https://<host>/<owner>/<repo>/pull/<n>`)
+must name that repo, case-insensitively; another repo, PRs naming more than
+one, or a url naming none make the part `unavailable`, `gh read another
+repo: expected <host/owner/name>, got <host/owner/name>`. With zero PRs, or
+no expected repo, the list stands unchecked. The part records the expected
+repo as `repo` (`host/owner/name`) and `repo_source` whenever one was worked
+out, whatever gh then answered; both are empty when none was. A list holding
+exactly `prListLimit` (1000) PRs may have been cut short, so it is
+`unavailable`, `truncated`, whatever lister produced it. When the remotes
+part is unavailable, the PR part is read only if `GH_REPO` names the repo;
+otherwise it is `unavailable`, `gh repo unknown: the remotes could not be
+read`, and gh is not called. An interrupted *after* records it `interrupted`
+with the others. Tests inject `remote.FakePRLister`; no test
+runs a real gh.
+
+**Entries.** The diff of two snapshots gives `remote_added`,
+`remote_removed`, `remote_url_changed`, `branch_created`, `branch_moved`
+(old and new sha) and `branch_deleted`, then the PR kinds, by number:
+`pr_opened`, `pr_updated` (same number, head sha `head_ref_oid` moved — a
+new `updatedAt` or a renamed head branch alone gives no entry) and
+`pr_no_longer_open` (closed or merged; only a PR open at the *before* can
+show). Branch refs are compared only for a
+remote both sides list with the same fetch URL, or one a guarded *after*
+read through its *before* URL (see the guard, below); an added, removed or
+re-pointed remote gets a `not_compared` item for its branches instead. A
+part unavailable on either side gives a `not_compared` item with the reason,
+so "no change" and "could not see" never read the same. A PR part not
+observed on either side gives `not compared: pull_requests: …` the same
+way, and so do two PR parts that both record a `repo` and name different
+ones (case-insensitively), reason `different repos: before <repo>, after
+<repo>`; a side with no `repo` recorded compares as before. A snapshot
+written before the part existed has none, which reads
+`not recorded` (a resumed old run's between-legs diff says `unavailable
+before: not recorded`).
+
+**Attribution.** A `branch_created` or `branch_moved` entry in a leg is
+`run_commit` when its new sha passes a local check, and so is a `pr_opened`
+or `pr_updated` entry when its new head sha does, all through
+`GitManager.CommitAttributable`: the sha is a commit in the invocation
+repository, it is not an ancestor of `run_base_sha` (the invocation
+repository's `HEAD` when the run's first leg started, carried by `resume`),
+and it is an ancestor of one of the run's own `refs/heads/omg/<run-id>/`
+branches. Every other entry — the no-sha kinds (`pr_no_longer_open` included),
+a sha that fails the check, every between-legs entry, and every entry of a run
+with no `run_base_sha` — is `not_attributable`. The check proves where a
+commit came from, never who moved the ref.
+
+**Printing.** After the ledger table, `run`, `auto` and `resume` print the
+leg's record (a resumed leg first prints its between-legs set):
+
+```
+Remote changes (observed: remotes, branches, pull_requests):
+  branch_created origin/feat/x at 333333333333 — observed during the run; points at a commit this run made
+  remote_added mirror https://example.com/m.git — observed, not attributable
+  pr_opened #11 omg-out at 333333333333 — observed during the run; points at a commit this run made
+  pr_updated #8 feat/eight 222222222222 -> 444444444444 — observed, not attributable
+  pr_no_longer_open #10 gone (was 222222222222) — observed, not attributable
+  not compared: branches of mirror: remote added: it has no before refs to compare
+```
+
+A PR part gh could not read prints, for instance, `not compared:
+pull_requests: unavailable after: not authenticated`. When the PR part was
+compared and its *after* snapshot recorded a repo, the observed list names
+it with its source, `pull_requests of github.com/owner/name (gh default)`;
+with no repo recorded it reads `pull_requests`. The between-legs line takes
+the repo from the resumed leg's *before* snapshot.
+
+`run_commit` reads "observed during the run; points at a commit this run
+made"; `not_attributable` reads "observed, not attributable". No entry and
+nothing uncompared prints one line, `Remote changes: none observed (observed:
+remotes, branches, pull_requests)`. With nothing changed but a part not
+compared, the line says `none observed in the parts compared` and a
+`not compared:` line follows for each such part.
+
+**The guard: `--forbid-remote-changes` (ADR 0046 §4, §5).** `run` and `auto`
+take the flag; it is persisted as `forbid_remote_changes`, and `resume` takes
+no flag of its own but reads it from the snapshot, so every later leg is
+guarded as the first was. On a guarded leg, after its *after* snapshot, the
+engine reads the leg's own entries — never the between-legs set — and fails
+the leg if any is **forbidden**, and only these are:
+
+- `branch_created` or `pr_opened` labelled `run_commit`;
+- `remote_added` (no sha, and new by definition).
+
+Nothing else is ever forbidden: `branch_moved` and `pr_updated` whatever their
+label, `remote_removed`, `remote_url_changed`, `branch_deleted`,
+`pr_no_longer_open` and every between-legs entry are reported only, with or
+without the flag. So a push of the run's own commits onto a branch that
+already existed, `main` included, is reported and never fails the run
+(docs/LIMITATIONS.md).
+
+*Where the commit check could not run, the leg says so.* The check reads the
+repository and its config, so a node that breaks that config can make the
+check fail on its own commit, and one that writes `.git/shallow` can hide
+its commit's parents from it. On a guarded `run` leg whose *after* could not
+read the repository's config, or whose check's own git read failed — not a
+proven false — the leg's observed `branches` and `pull_requests` parts get a
+`not_compared` item with the reason `attribution unavailable: repository
+config unreadable` when the config fingerprint read failed, or `attribution
+unavailable: attribution check read failed` for any other failure of the
+check's own git read (a timeout, say); when the shallow file in the common
+git dir is not what the *before* pinned (its SHA-256, kept in memory only),
+the reason is `attribution unavailable: shallow boundary changed`. The
+config reason wins when both reads failed. The entries keep the
+label the check answered, nothing more is forbidden, and a leg whose nodes
+all passed exits 0; the end line (below) names those parts not guarded with
+the reason and never as guarded. A config that changed but stays readable
+(an `insteadOf`, say) is read by the check as usual, so a node's own push
+behind it is still `run_commit` and exits 6. The check's `rev-parse`,
+`merge-base` and `for-each-ref` run with `GIT_NO_REPLACE_OBJECTS=1` and
+`GIT_GRAFT_FILE=/dev/null`, so neither `refs/replace` nor
+`.git/info/grafts` can make a node's commit read as an ancestor of the
+base. An `auto` leg names those parts not guarded already, with `auto: no
+run branches`.
+
+A forbidden entry ends the leg with `RemoteChangeForbiddenError`, **exit 6**,
+printed on stderr like exit 1: `oh-my-graph: new remote state observed during
+the run, and --forbid-remote-changes was set: <entry> (<label>); …`. It is
+checked whatever `scheduler.Run` returned, and it is not a node failure, so
+`--continue-on-fail` cannot prune it. A node failure in the same leg is kept
+and reported with it (`; the leg also failed: …`); the exit is still 6. A leg
+that **paused** — at a gate or on the session limit — while holding a
+forbidden entry fails too (`; the leg had paused at gate "<id>", and that
+pause is withdrawn`, or `… on the session limit at <nodes> …`): the pause is
+withdrawn from `state.json`, `run_finished` says `"failed"`, no pause hint is
+printed, and the run reads `FAIL`; it continues with `resume --retry-failed`,
+its gate pausing again when reached. Unlike exits 3 and 5 a guarded failure
+has a run directory, and it reads `FAIL` in `runs list`, `show` and every
+surface of the shared rule even with every node `PASS`, because a closed leg
+whose outcome is `"failed"` reads `FAIL` before its node count is looked at
+(ADR 0023 §2.6 as amended: exit 1 or 6 ↔ `FAIL`). That rule reads no guard:
+an unguarded leg closes `"failed"` with every node `PASS` only when an
+interrupt lands on its *after* snapshot, which exits 1 and reads `FAIL` too
+(#434). In a goal loop a guarded
+failure is a failed cycle: the assessor gets `RunPassed=false` and the loop
+goes on to its next cycle, as after any failed run. `auto` exits 6 only when
+the final cycle's run made a forbidden change, its last line naming it as
+`run` does; one made only in a non-final cycle is that failed cycle and
+nothing more, so the final cycle alone decides the exit code and message,
+which do not mention it.
+
+*An unavailable part is not guarded.* The run still starts; the verdict uses
+only the parts compared. A guarded leg whose *before* snapshot could not read
+a part says so after the `Running graph …` line (or the resume banner):
+
+```
+--forbid-remote-changes: not guarded (unavailable at this leg's start): pull_requests (not authenticated); guarded: remotes, branches
+PR part not guarded: not authenticated
+```
+
+and after the change record it names every part the leg did not compare — a
+part lost only at the *after* snapshot, or an interrupted *after*, included:
+
+```
+--forbid-remote-changes: not guarded (not compared): pull_requests (not authenticated); guarded: remotes, branches
+PR part not guarded: not authenticated
+```
+
+A leg whose attribution was unavailable says so on the same line, with the
+plain header:
+
+```
+--forbid-remote-changes: not guarded: branches (attribution unavailable: repository config unreadable); pull_requests (attribution unavailable: repository config unreadable); guarded: remotes
+PR part not guarded: attribution unavailable: repository config unreadable
+```
+
+The `PR part not guarded: <reason>` line appears only when `pull_requests` is
+among those parts, so an operator who reads only the end of the output still
+sees it; `<reason>` is the part's reason (gh's own `detail` stays in
+`state.json`). A remote whose branches alone were not compared is named too,
+as `branches of <remote> (<reason>)`, and `guarded:` then leaves out
+`branches`. A guarded leg's *after* reads each remote present at the leg's
+*before* through the raw fetch URL recorded at that *before* — kept in memory
+only; `state.json` keeps the redacted URL and lists those remotes' names in
+`branches.read_through_before_url`; the URL reaches git through `GIT_CONFIG_*`
+env as a temporary remote, never on the argv of the git process the engine
+starts, which needs git 2.31 or later, else the branches read as not
+guarded — so removing or re-pointing a remote
+cannot hide a push (a re-pointed remote's new repository is named `not
+compared`); when the repository's own config changed since the *before*, or
+cannot be read, or `git remote -v` fails, those reads run from an empty
+temporary directory outside the repository, with only global and env config;
+a remote added during the leg is read by name, and a *before* URL
+that cannot be read leaves `branches` not compared, which the end line says. A resumed leg prints its own launch notice from its own
+*before*. An unguarded run prints neither notice.
+
+**Storage.** `state.json` carries `run_base_sha` and `remote_changes`
+(`legs`, each with `before`, `after` and `changes`, and `between_legs`),
+additive and optional, so the schema stays 3 and no event is added
+(docs/RUN-FEED.md); the `pull_requests` part is additive within it, as are
+its `repo` and `repo_source`, and a snapshot without them loads unchanged.
+`forbid_remote_changes` is not additive in that sense — an older binary that
+dropped it would finish the run unguarded — so a guarded snapshot is stamped
+`runstate.SchemaWithRemoteGuard` = **5**, with or without conventions, and an
+older binary refuses to resume it; an unguarded one stays 3 (4 with
+conventions). Load accepts 3, 4 and 5.
+Every git command runs on `worktree.GitManager`, through the
+`worktree.RemoteObserver` interface, with `GIT_TERMINAL_PROMPT=0` and an empty
+`GIT_ASKPASS` added to the scrubbed environment. That stops only git's own
+prompts, an askpass helper's included — ssh asks on `/dev/tty` itself for an
+unknown host key or a locked key — so `git remote -v` and `ls-remote` also get
+`GIT_SSH_COMMAND=ssh -o BatchMode=yes` unless the user chose an ssh command
+(`GIT_SSH_COMMAND` or `GIT_SSH` in the environment, or `core.sshCommand` in
+the repository), which is left untouched; an ssh prompt then fails at once
+into an unavailable part. This widens the third seam's scope from the `git
+worktree` commands to the git commands the engine issues against the
+invocation repository; the git parts add no spawner, and gh is the one
+ADR 0046 adds. Tests inject `worktree.FakeRemoteObserver`. What the record
+cannot see is listed in docs/LIMITATIONS.md.
+
 ## Execution engine
 Scheduler = Kahn on `depends_on`, but maintains a **ready set** run concurrently:
 1. Validate on load: all depends_on ids exist; no cycles (DFS colour); fail fast
    with `GraphValidationError` naming the node.
 2. in-degree per node; seed ready set with in-degree 0.
 3. Launch every ready node as a goroutine under `errgroup`, gated by a buffered
-   semaphore (size = min(graph.concurrency, globalCap=10), default 4). On each
-   SUCCESS, decrement dependents' in-degree; newly-0 join ready set.
+   semaphore (size = min(graph.concurrency, globalCap=10), default 4); the
+   scheduler admits no node whose run's context is already cancelled at its
+   launch check — the goroutine checks the context before and after taking a
+   slot (#432). A cancel that lands after that last check reaches `runNode`
+   with the context already cancelled, and the node's own cancellation
+   handling applies. On each SUCCESS,
+   decrement dependents' in-degree; newly-0 join ready set.
 4. Node failure → retry policy; still failed → **halt (default)**: cancel shared
    context → kills in-flight children → exit non-zero naming the failing node.
    A sibling the halt cancelled is recorded with the causal story —
@@ -1403,6 +1761,7 @@ after the runner returns an outcome. **All configured predicates must pass.**
 | predicate | judges | trusts the node? |
 |---|---|---|
 | `exit_zero` | the subprocess exit code | no |
+| `result_min_bytes` | the byte length of the node's `.result` text | **yes — self-report** |
 | `result_matches` | a regex over the node's `.result` text | **yes — self-report** |
 | `verify` | a command the ENGINE runs, by its own exit code/output | no |
 
@@ -1415,9 +1774,27 @@ by emitting "PASS", which is narration, not evidence. `verify` is the only
 predicate that observes state outside the LLM's own account of itself, and it is
 what a node whose success is externally observable should carry.
 
+`result_min_bytes` is a floor on the length, in bytes, of that same `.result`
+string `result_matches` reads (`len(outcome.Result)`, before any regex). A
+node's result is its whole artifact — its final assistant message, nothing
+earlier — so a closing remark that points at work "above" can pass a regex
+while handing dependents nothing (#446). The field is a non-negative integer:
+`0`, or leaving it unset, means no minimum, and a negative value is a load
+error (`GraphValidationError`, `success_check result_min_bytes -1 must not be
+negative (0 means no minimum)`). It runs after `exit_zero` and before
+`result_matches`. A miss is a `NodeCheckError` with predicate
+`result_min_bytes` and the detail `result is N bytes, below the minimum of M`,
+which names the two sizes and never quotes the reply. It maps to the same retry
+cause as a `result_matches` miss, `result_mismatch`, so `retry.on`, the retry's
+quote of the previous reply (ADR 0020) and a `feedback:` arc all treat it
+exactly as they treat a `result_matches` miss. Like `result_matches` it
+measures what the node said, so a PASS it decides alone is `self-reported`,
+not `exit-only`.
+
 ```yaml
 success_check:
   exit_zero: true
+  result_min_bytes: 200                  # optional; bytes of .result, 0/unset = no minimum
   result_matches: '^[*_`\s]*PASS'        # optional, secondary — see "Verdict patterns"
   verify:
     command: "go test ./... -run TestFoo" # required; run via the platform shell (`sh -c` on unix, `cmd /c` on Windows)
@@ -1456,9 +1833,10 @@ means (see "Gate nodes and `resume`", on why the flag pair is registered on
 
 ```go
 type SuccessCheck struct {
-	ExitZero      bool          `yaml:"exit_zero" json:"exit_zero,omitempty"`
-	ResultMatches string        `yaml:"result_matches" json:"result_matches,omitempty"`
-	Verify        *Verification `yaml:"verify" json:"verify,omitempty"` // nil = no evidence check
+	ExitZero       bool          `yaml:"exit_zero" json:"exit_zero,omitempty"`
+	ResultMatches  string        `yaml:"result_matches" json:"result_matches,omitempty"`
+	ResultMinBytes int           `yaml:"result_min_bytes" json:"result_min_bytes,omitempty"` // 0 = no minimum; negative = load error
+	Verify         *Verification `yaml:"verify" json:"verify,omitempty"`                     // nil = no evidence check
 }
 
 // Verification is a pointer field so "absent" and "zero" are distinguishable,
@@ -1483,8 +1861,9 @@ the graph the second leg executes would quietly differ from the one the first
 leg did. `graph.go` states this at the struct itself; copy the pair, not just
 the `yaml` half.
 
-`SuccessCheck.IsZero()` must also test `Verify == nil`, and `Validate` must
-reject an uncompilable `result_matches`, an empty `command`, an unparseable
+`SuccessCheck.IsZero()` must also test `ResultMinBytes == 0` and
+`Verify == nil`, and `Validate` must reject a negative `result_min_bytes`, an
+uncompilable `result_matches`, an empty `command`, an unparseable
 `timeout`, a timeout over the ceiling, and an uncompilable `output_matches` — at
 load, naming the node (`GraphValidationError`), never mid-run. Changing this
 struct touches loader, validator, shipped example graphs and tests together.
@@ -1526,9 +1905,9 @@ So a verdict pattern is written in two halves, and both are load-bearing:
   shipped prefix verdict carries the offer: *anything you need to qualify
   goes AFTER the verdict, never before it* — as one unbroken line, so
   `grep -c "Anything you need to qualify" graphs/*.yaml graphs/fragments/*.yaml`
-  is a sweep that cannot silently miss a node. That sweep counts **31
-  declarations, covering 40 runtime nodes** — a fragment states the clause
-  once and every node citing it gets it, which is the point: eleven of the 31
+  is a sweep that cannot silently miss a node. That sweep counts **30
+  declarations, covering 39 runtime nodes** — a fragment states the clause
+  once and every node citing it gets it, which is the point: eleven of the 30
   live in `graphs/fragments/`, in eight files, and carry twenty of the nodes
   between them.
   One of the eleven is `read-and-report`, and it covers no runtime node yet:
@@ -1561,7 +1940,28 @@ So a verdict pattern is written in two halves, and both are load-bearing:
   `PASS`. Nor is an action the goal forbids the run to take — pushing,
   opening or editing a pull request, creating a remote: that is the
   operator's next step, not a qualification a reader would act on, so it is
-  never a reason to reply `FAIL` (#388). The pattern itself is unchanged — the caveat found a home in the
+  never a reason to reply `FAIL` (#388). The same check node observes and
+  judges and never changes repository state: no `git checkout`, `switch`,
+  `reset`, `restore`, `stash`, `commit`, `merge` or `rebase`, no branch
+  created or deleted and no tag. A checked-out HEAD belongs to one directory,
+  so switching it is the write-side form of asserting on it. The node reads
+  another ref with `git show <ref>:<path>` or `git diff <a>..<b>`. A command
+  that would need another ref checked out to run belongs to the node that
+  made the work, or to `--verify-cmd`; a check node runs its own commands,
+  done-list ones included, in the tree as it finds it (#427). On a branch goal
+  it first confirms, in the tree that holds the work,
+  `git -C <tree> rev-parse HEAD` equals `git -C <tree> rev-parse <branch>` and
+  replies `FAIL`, still checking nothing out, if they differ. That tree may be
+  a git worktree of the same repository or another repository, and the
+  done-list commands run in it too (`go -C <tree> ...`, `make -C <tree> ...`,
+  `git -C <tree> ...`, under the `Bash(go *)`, `Bash(make *)` and
+  `Bash(git *)` patterns already planned), so nothing is checked out anywhere.
+  If the tree's path is unknown, or the command that reaches it is not covered
+  by a planned pattern, the command belongs to the node that made the work or
+  to `--verify-cmd`, and the `FAIL` reason says so. The sha comparison compares
+  whether the CONTENT is the same (two commit shas), not the branch NAME, so it
+  does not conflict with the rule that a check node asserts repository state,
+  not checkout state, and never asserts on `--abbrev-ref HEAD`. The pattern itself is unchanged — the caveat found a home in the
   prompt, not in a relaxed anchor (#264). Every `success_check` that prompt
   hands out with a `result_matches` — this whole-reply pin, the prefix
   verdict a report node may take instead, and the alternative it names to a
@@ -1626,10 +2026,21 @@ loop by something other than the reviewer's silence.
 The severity floor shipped second (ADR 0043): the review fragments answer in
 three values, below, and the shipped gates (`gated-lane`'s `review`,
 `self-dev`'s `review-verdict`) accept `MINOR:` and fail only `FINDINGS:`, so
-a nit rides into the PR body and only a blocking finding fires the arc. A
+a nit rides into the PR body and only a blocking finding fires the arc.
+**Planned** review nodes now use the same gating verdict: the planner prompt's
+feedback-arc rule tells the node declaring `feedback` to open with one of the
+three bare tokens, graded the same way — a claim that is not true (code,
+comment or docs) or a change to behaviour or correctness is `FINDINGS:`, never
+`MINOR:`, which is only for form when the meaning is already right — and hands it
+`{"exit_zero": true, "result_matches": <the gating pattern>}`, rendered from
+`coordinator.plannedReviewGatingPattern`, which
+`TestPlannedReviewGatingPatternMatchesReviewFragments` holds byte-identical to
+the fragments' spelling. Only that node gets it; the planned final check keeps
+its whole-reply `PASS` pin (`branchEvidenceRule`). A
 re-run reviewer is also told that an item it rated minor stays minor unless
-the rework changed the code it is about, so a nit cannot be promoted into a
-new round over code nobody touched. Neither half is a convergence proof —
+the rework changed the code it is about — a claim that is not true was never
+minor, so it is the exception — so a nit cannot be promoted into a new round
+over code nobody touched. Neither half is a convergence proof —
 whether #288's first half, `{{ self.previous }}`, made the shipped loops
 converge is still unmeasured, and #288 stays open for that measurement and
 for the ledger, which does not tell a `MINOR:` pass from a `CLEAN` one.
@@ -1787,7 +2198,7 @@ meant. Note that the shaping rule binds the negative branch too: closing it
 with `\S` lets the separator class hand its own last character back as the
 reason, so `WITHHELD:` and `WITHHELD —` both pass carrying no reason at all —
 hence `[[:alnum:]]`, which the decoration a real reason is written behind
-(`**WITHHELD**: CodeRabbit has not concluded`) still reaches. Two rules keep
+(`**WITHHELD**: recheck left test pending`) still reaches. Two rules keep
 it honest. Pick tokens where neither is a prefix of the
 other and neither contains a separator a model may render differently —
 `WITHHELD` over `NOT-MERGED`, because a model told to write `NOT-MERGED` will
@@ -1804,8 +2215,10 @@ also carries a `verify` that judges what no model wrote this turn —
 `recheck`'s recorded verdict and the PR's live state on GitHub. After
 `RECHECKED <sha>` it passes only if the PR is MERGED at exactly that 40-hex
 head; after `UNSETTLED`, only if the PR is still OPEN. A `WITHHELD` after
-`RECHECKED` — a denied merge, a refused `--admin` — now fails the run, and a
-queued auto-merge fails too, because the graph merges directly. A green
+`RECHECKED` — a denied merge, a refused `--admin`, a review thread `merge`
+could not list or resolve, or one it would not resolve because somebody other
+than `coderabbitai` started it (#463) — now fails the run, and a queued
+auto-merge fails too, because the graph merges directly. A green
 `merge-shepherd` run means the PR landed at the SHA `recheck` judged, or was
 deliberately left open after an `UNSETTLED` one.
 
@@ -1813,9 +2226,10 @@ deliberately left open after an `UNSETTLED` one.
 absent.** A node that *waits* has one more outcome than a node that decides:
 the thing it waited for concluded well, it is stuck on something no waiting
 reaches, or it had not concluded when the timeout arrived.
-`merge-shepherd`'s `recheck` — the re-wait for the check rollup and the review
-after triage may have pushed a fix — is the shipped case, and it writes all
-three. The pattern is
+`merge-shepherd`'s `recheck` — the re-wait for the check rollup on the
+current head, which also requires an approval line naming that head (a
+missing one is `LATCHED` at once, never waited for) — is the shipped case,
+and it writes all three. The pattern is
 ``'^[*_`\s]*(RECHECKED|UNSETTLED)[*_`\s:]+[0-9a-fA-F]{7,40}\b'``; the stuck
 outcome is `LATCHED <sha> — <what>; unblock: <act>`, which appears in the
 prompt and **not** in the pattern. Three rules, none of them new:
@@ -1823,12 +2237,12 @@ prompt and **not** in the pattern. Three rules, none of them new:
 - **Leaving a token out of the pattern is how a graph halts on purpose.** A PR
   only a person can unstick must not reach the human gate, so `LATCHED` is
   written by the prompt, matched by nothing, and fails the node — the same
-  shape as `triage`'s `BLOCKED`. The absent token is part of the grammar; a
-  reader who sees only the regex sees two thirds of it, which is why the prompt
-  names all three. It also bounds what the two-halves rule can deliver: a
-  pattern cannot *shape* a token it must reject, so `LATCHED`'s second half —
-  the `unblock:` act — is prompt-side only, and what holds it is a test
-  (`internal/graph/shipped_graphs_test.go`), not a regex.
+  shape the retired `triage` node's `BLOCKED` had. The absent token is part of
+  the grammar; a reader who sees only the regex sees two thirds of it, which is
+  why the prompt names all three. It also bounds what the two-halves rule can
+  deliver: a pattern cannot *shape* a token it must reject, so `LATCHED`'s
+  second half — the `unblock:` act — is prompt-side only, and what holds it is
+  a test (`internal/graph/shipped_graphs_test.go`), not a regex.
 - **Split the failing outcomes by the operator's next ACTION, not by
   severity.** This node used to call its halting verdict `BLOCKED` and define
   it as RED — "a judgment that something is wrong with the code". That filed
@@ -1862,24 +2276,38 @@ prompt and **not** in the pattern. Three rules, none of them new:
   existed, `merge` answered `WITHHELD` to those same unfinished reviews, which
   also passes, and three of the five hits that motivated the node ended exactly
   there. Only two of those three were slow: a re-review still `PENDING` on the
-  triage commit (PR #111, PR #137). The third (PR #134) was a *new*
-  `CHANGES_REQUESTED` against it — a latch, which `recheck` answers `LATCHED`,
-  halting before the gate rather than reaching it as an `UNSETTLED`. One
-  CodeRabbit `CHANGES_REQUESTED` is the exception and does not latch: the one
-  `triage` already answered in the same run by replying, without a push
-  (#382). Triage ends its report with `coderabbit-answered-through: <T>`, the
-  `submittedAt` of the newest bot review it answered, copied from gh. A bot
-  `CHANGES_REQUESTED` on head with `at` ≤ `<T>` is self-resolving. `recheck`
-  waits for a newer review: an `APPROVED` is green, a `CHANGES_REQUESTED` is
-  `LATCHED`, and a `COMMENTED` never settles it. If none arrives within the
-  budget, the answer is `UNSETTLED`. A `<T>` that matches no real bot review
-  counts as absent and latches (ADR 0021's 2026-10-13 update). Admitting
+  commit the since-retired `triage` node pushed (PR #111, PR #137). The third
+  (PR #134) was a *new* `CHANGES_REQUESTED` against it — a latch, which
+  `recheck` then answered `LATCHED`, halting before the gate rather than
+  reaching it as an `UNSETTLED`. Since #463 CodeRabbit is advisory: nothing
+  waits for its review, its status context is dropped from the rollup, and its
+  `CHANGES_REQUESTED` latches nothing. The `triage` node that answered its
+  comments, and could push a fix, is gone — no node pushes. What `recheck`
+  judges instead is an approval line: a PR comment line starting
+  `Reviewed-by:` and carrying a 7-40 character hex token followed by one
+  space and the word `approved`, where that token is a prefix of the head SHA.
+  `<sha> not approved`, `<sha> unapproved`, a SHA written after the word and
+  one naming an older SHA do not count, and the
+  comment's author is not checked, because every agent posts through one
+  GitHub account. A head with no such line is `LATCHED`, and the act is the
+  reviewer posting one. Review threads follow one rule: the engine never
+  resolves a human's conversation. The owner comments through the agents'
+  GitHub account, so any thread whose first comment is not `coderabbitai`'s
+  may be a person's word. `merge` resolves only `coderabbitai`'s unresolved
+  threads, naming each (path, url), and then merges; finding any other
+  unresolved thread, it resolves nothing and answers `WITHHELD`, listing
+  them (author, url). Admitting
   a state word makes the green-run-merged-nothing class *rarer* — the common
   case, where restarted checks conclude in minutes, now merges — but it does
   not remove it, and a graph that buys this exception owes its header that
   sentence. The exception is also narrower than it was: since 2026-08-11
   `UNSETTLED` may only be written over something that was still MOVING, so the
-  latched conditions that used to reach it now halt instead.
+  latched conditions that used to reach it now halt instead — with one
+  deliberate exception since #463. An unresolved review thread somebody other
+  than `coderabbitai` started is a latch by that axis, yet `recheck` answers
+  `UNSETTLED <sha>` over it and lists it (author, url): the maintainer chose to
+  show a person's open conversation at the gate rather than halt before it,
+  and `merge` withholds over `UNSETTLED` as it always has.
 
 Widening the separator class between a token and its payload is the one
 tolerance worth buying node by node, and the currency is what a false FAIL
@@ -1932,14 +2360,15 @@ The rule is stated here and swept for by `lint` and `run --dry-run`
 "a prompt is not a mechanism" shape one level up. Two advisories, both cheap
 and both drawn from a real miss: a prompt that demands a token (`START your
 reply with…`) under a `success_check` with no `result_matches`, and a
-`result_matches` declared without `exit_zero` — which silently deletes the
-exit-code guard a node had for free while it declared no check at all
-(`SuccessCheck.IsZero`), so a "fix" that adds a predicate can remove one.
+`result_matches` or `result_min_bytes` declared without `exit_zero` — which
+silently deletes the exit-code guard a node had for free while it declared no
+check at all (`SuccessCheck.IsZero`), so a "fix" that adds a predicate can
+remove one.
 They stay advisories: neither can judge whether a payload is shaped tightly
 enough to reject a promise, which is the part that still needs a reader.
 The second never fires on a graph `auto` planned: trusted code gives every
-planned `result_matches` its `exit_zero` after validation
-(`coordinator.requireExitZero`, #371), so the warning is left to a
+planned `result_matches` or `result_min_bytes` its `exit_zero` after
+validation (`coordinator.requireExitZero`, #371), so the warning is left to a
 hand-written graph, which nothing rewrites.
 
 The engine's matching semantics stay deliberately dumb — normalizing the reply
@@ -1948,12 +2377,30 @@ in Go (trim, strip emphasis, case-fold) would change what every existing
 Until such an ADR exists, the idiom above is the fix.
 
 **Where it runs in the node lifecycle** (`schedule.runNode`):
-`Handoff.ResolveInputs → NodeRunner.Run → exit_zero → result_matches → verify →
+`Handoff.ResolveInputs → NodeRunner.Run → exit_zero → result_min_bytes →
+result_matches → verify →
 Handoff.PersistOutput → budget_usd → RunState.RecordNode + RunLedger.Record →
 enqueue dependents` (the same order `schedule.runNode`'s own doc comment
 fixes). Ordering is
 deliberate: the in-memory predicates are free, the verification command is not,
 and a node that crashed should not have a command run against the wreckage.
+
+One exception, and only in `auto` (#468): an injected `--verify-cmd` sink
+whose reply missed `result_matches` still runs its verify, as evidence only.
+Both legs pass `coordinator.InjectedVerifyNodes` into
+`schedule.Options.VerifyOnResultMismatchNodes`. The node still FAILS on
+`result_matches`: same cause, retry token, feedback and judgment handling; a
+passing build never makes it a PASS and a failing one never replaces the
+cause. Only the `verification` record is kept, so `state.json` and the goal
+assessor can tell a broken tree from a picky check node. An invalid pattern,
+an `exit_zero` or a `result_min_bytes` failure still skips the verify. It is
+not engine-wide because a hand-written graph relies on `result_matches`
+gating verify when its verify acts: `graphs/gated-dev.yaml`'s review verify
+writes the approval ref `refs/omg-approved/...` and must never run for a
+FINDINGS review, `graphs/self-dev.yaml`'s `review-verdict` relies on a
+FINDINGS reply never reaching verify, and merge-shepherd's verifies act too.
+A `--verify-cmd` is the user's own build command, attached by trusted code,
+and has no such role. A `run` of a hand-written graph passes an empty set.
 
 **Who runs it — a second exec seam, not the NodeRunner.** A verification command
 is not a claude invocation, so it does not belong behind `NodeRunner` (that
@@ -1978,9 +2425,10 @@ type Verifier interface {
 }
 ```
 
-- `ShellVerifier` (prod) is the second of the program's exactly four
+- `ShellVerifier` (prod) is the second of the program's exactly five
   process-spawning seams (ADR 0002; the third is `worktree.GitManager`, ADR
-  0005; the fourth is `browser.ExecOpener`, ADR 0006) and the only object in
+  0005; the fourth is `browser.ExecOpener`, ADR 0006; the fifth is
+  `remote.GHRunner`, ADR 0046) and the only object in
   `internal/verify` that spawns anything. Injected by `cmd/oh-my-graph`, never constructed by
   the scheduler.
 - `RefusingVerifier` is the `Options.Verifier` default:
@@ -2005,13 +2453,13 @@ type Verifier interface {
   one kind: minimal implementation, sufficient interface.
 
 **This narrows the "only CLIRunner touches `os/exec`" invariant, on
-purpose.** The invariant's restated form: *exactly four objects may spawn a
+purpose.** The invariant's restated form: *exactly five objects may spawn a
 process — `runner.CLIRunner`, `verify.ShellVerifier`,
-`worktree.GitManager` (see "Worktree isolation") and `browser.ExecOpener`
-(ADR 0006) — each behind its own injected interface, and no other package
-imports `os/exec`.* Both purposes survive: the subscription-auth scrub still
-has exactly one home per spawner, and the engine is still fully testable with
-zero spawns. See ADR 0002, ADR 0005 and ADR 0006.
+`worktree.GitManager` (see "Worktree isolation"), `browser.ExecOpener`
+(ADR 0006) and `remote.GHRunner` (ADR 0046) — each behind its own injected
+interface, and no other package imports `os/exec`.* Both purposes survive: the
+subscription-auth scrub still has exactly one home per spawner, and the engine
+is still fully testable with zero spawns. See ADR 0002, ADR 0005 and ADR 0006.
 
 **The env scrub applies to verification commands too.** `verify: { command:
 "claude -p ..." }` is legal and would otherwise run on metered API billing if
@@ -2074,7 +2522,9 @@ by design, persists everything a second leg needs, and exits.
    refused to start for want of build evidence (ADR 0030 — nothing ran, nothing
    is resumable, nothing was billed, and no run directory exists), `5` = `auto`'s
    `--verify-cmd` was already red on the starting tree (#315 — the same: no model
-   call, no run directory). A pause is not a failure and must not be reported as
+   call, no run directory), `6` = a `--forbid-remote-changes` run observed a
+   forbidden remote change (ADR 0046 — it has a run directory, and it reads
+   `FAIL`). A pause is not a failure and must not be reported as
    one; nor is a refusal.
 
 `--continue-on-fail` does not apply to gates: a pause always stops the whole
@@ -2256,6 +2706,10 @@ incompatible snapshot is refused rather than misread:
   are not in this list but in the gate decisions below, written by the same
   `recordGateApprove` path every approval takes. Optional and additive too:
   absent on every flag-less `run` and on every `auto`, schema still 3.
+  `forbid_remote_changes` (ADR 0046) is the same class as `continue_on_fail`
+  — it changes what the run's verdict means — but it is **not** additive: an
+  older binary would drop it and finish the run unguarded, so a snapshot
+  carrying it is stamped schema 5 (see "Remote change record").
 - **per-node completion records**: verdict, **session id**, cost, duration,
   artifact path. The cost is the session-corrected `cost_usd`; beside a session
   id and a known USD amount the record also carries `reported_cost_usd`, the raw
@@ -2293,7 +2747,10 @@ incompatible snapshot is refused rather than misread:
   node carries its final attempt's record. It is absent on a node with no
   verify, on a gate or a feedback-loop marker, and on a node whose kept
   attempt never reached its verify (an earlier predicate failed, or the
-  spawn did), because a record there would claim a command ran. Additive and
+  spawn did), because a record there would claim a command ran. The one
+  exception is an `auto` sink whose reply missed `result_matches` (#468): its
+  injected `--verify-cmd` still ran, as evidence only, so its FAIL carries
+  the record. Additive and
   optional: a run without a verify writes byte-identical `state.json`, and the
   schema stays at 3. `resume` and `--retry-failed` copy whole node records into
   the new snapshot, so an earlier leg's record is carried forward unchanged.
@@ -2327,9 +2784,11 @@ incompatible snapshot is refused rather than misread:
   in-flight siblings drain and before the gate branch, so a leg that pauses on
   a limit and at a gate persists both records while the gate still wins the
   returned error. It is cleared the way `gate.paused_at` is: `continueRun`
-  (`cmd/oh-my-graph/resume.go`) seeds the resumed leg's recorder without it,
-  so that leg's first write drops it, and a limit the leg hits records its
-  own. Display only: `runs list` and the end-of-leg pause hint name the cause
+  (`cmd/oh-my-graph/resume.go`) seeds the resumed leg's recorder with it as
+  loaded, and `RecordLegGate` drops it once the leg's before remote snapshot
+  completes uninterrupted (a failed write of that drop ends the leg before
+  any node starts, the run still paused and resumable by the same command),
+  and a limit the leg hits records its own. Display only: `runs list` and the end-of-leg pause hint name the cause
   from it, and `resume --approve/--reject` on such a run says it is paused on
   a limit rather than "not paused"; `runstatus` does not read it, nothing a
   resume re-launches depends on it, and its write is non-fatal, like a node's.
@@ -2419,7 +2878,14 @@ crashed run's progress. Two resume modes read that file: the gate mode only
 continues a run whose snapshot actually recorded a gate pause
 (`Gate.PausedAt != ""`) and refuses anything else with "run is not paused"
 — or, when the snapshot holds a `limit_pause` record, names that limit and
-points to `--retry-failed` (see `resumeGateLeg`'s guard) — while `--retry-failed` continues a run whose
+points to `--retry-failed`, or, when the named gate's approval is already
+saved (a leg interrupted or failed past it), says the gate "was already
+approved" and then, by the run's status: names
+`oh-my-graph resume <run> --retry-failed` when a retry would continue the
+run, adds "(nothing to resume)" when it would not, or says "the run's status
+could not be read" with the cause when it cannot be read; every case exits
+non-zero and starts no node (#433; see `alreadyApprovedRefusal`) — while
+`--retry-failed` continues a run whose
 snapshot recorded failures (see the CLI contract below). A Ctrl-C'd or
 crashed run that recorded neither a pause nor a failure is still neither
 mode's business — resuming that is future work. A snapshot
@@ -2462,6 +2928,10 @@ oh-my-graph resume <run-id> (--approve <gate-id> | --reject <gate-id> | --retry-
   semantic. `--no-web` is accepted with `run`/`auto`'s exact meaning: a
   resumed leg embeds the same live view under the same TTY gate (see "Web
   live view"), and this opts out.
+- `--forbid-remote-changes` is **not** a `resume` flag: a run launched with it
+  carries `forbid_remote_changes` in its snapshot, and every resumed leg is
+  guarded from that record, so no resume can turn the guard off (see "Remote
+  change record").
 - `--verify-cmd`/`--verify-timeout` are accepted for the opposite reason `--input`
   is refused: build evidence is the one thing a resumed leg must take from the
   human rather than from the run directory (ADR 0016 §4). An auto run started
@@ -2491,7 +2961,10 @@ oh-my-graph resume <run-id> (--approve <gate-id> | --reject <gate-id> | --retry-
   opening a new leg on the event stream — unless the run holds launchable
   nodes with no record at all (a session-limit pause leaves exactly that
   state — ADR 0009), in which case the leg runs them as "running unfinished
-  nodes"; a gate-paused run is still redirected to `--approve`/`--reject`.
+  nodes", or it is an unguarded run whose every node passed and whose last leg
+  closed `"failed"` (an interrupt on the *after* remote snapshot, #434), in
+  which case the leg launches no node and closes `"passed"`, so the run reads
+  `PASS`; a gate-paused run is still redirected to `--approve`/`--reject`.
 - **A subscription session limit is a pause, not a failure (ADR 0009) — on
   both runtimes.** The
   runner classifies the CLI's limit message (`NodeOutcome.SessionLimited`,
@@ -2602,7 +3075,11 @@ oh-my-graph resume <run-id> (--approve <gate-id> | --reject <gate-id> | --retry-
   executing (#163). `PAUSED` is read off the closed leg's `run_finished`
   outcome, never off the snapshot's gate block, which is what makes it cover
   ADR 0009's gate-less session-limit pause as well as a gate pause; both used to
-  render `FAIL`. `PASS` is the one value that requires the snapshot, so a
+  render `FAIL`. A closed leg whose outcome is `"failed"` reads `FAIL` before
+  the node count is looked at, guarded or not, so a guarded leg failed with
+  exit 6 and a leg interrupted during its *after* remote snapshot with exit 1
+  both read `FAIL` with every node `PASS`, as their exits say (ADR 0023 §2.6
+  as amended by ADR 0046: exit 1 or 6 ↔ `FAIL`; #434). `PASS` is the one value that requires the snapshot, so a
   settled run without one cannot claim it. `Status.Settled()` and
   `Status.InFlight()` are both predicates, because `PLANNING` splits the
   in-flight side — `ResolveRun` keys on `InFlight()` and would silently stop
@@ -3108,19 +3585,38 @@ in its place — and `pin.go` imports no `os/exec`. What it does not cover is in
 LIMITATIONS.md.
 
 **The planner is told what the engine's verify run covers, so no node repeats
-it (#392, #399).** With `--verify-cmd`, the planner's final-check paragraph
+it (#392, #399, #333).** With `--verify-cmd`, the planner's final-check paragraph
 (`finalCheckWithVerifyCommand`) quotes the command's exact text, `strconv.Quote`'d
 onto a line of its own, and says no planned node runs it: the engine runs it
-once, after the final node. A node that changes code runs only the tests for
-what it changed (for Go, the changed packages), never the whole suite. A
-whole-suite command the goal's done list names that is not the verify command,
-character for character, belongs to the final check node: if one of the Bash
-patterns a planned node can declare (`plannedBashPatterns`) covers it, that node
-runs it once and its PASS requires it to exit 0; if none does (`npm test`,
+at each sink node, which with the single final check node means once, after
+that node. So the paragraph also asks for exactly one sink, the final check
+node, with every other node its ancestor (#396): `attachVerifyCommand` attaches
+the command to every sink (ADR 0016 §2), so a second sink would run the whole
+suite again. The fix is the prompt's alone; the attachment is unchanged. A
+node that changes code runs only the tests for what it changed (for Go, the
+changed packages), never the whole suite. Any command the goal's done list names
+that is not the verify command, character for character, belongs to the final
+check node — a script, a linter or a single-package test as much as a whole
+suite (#333; the rule once named only whole-suite commands, so a done-list
+script slipped past it and the planner wrote a stand-in check). If one of the
+Bash patterns a planned node can declare (`plannedBashPatterns`) covers it, that
+node runs it once and its PASS requires it to exit 0; if none does (`npm test`,
 `pytest`), it replies FAIL naming the command — never a PASS over a done item
-nothing ran. That half is one string, `doneListCommandRule`, shared verbatim with
-the without-command paragraph (`finalCheckWithoutVerifyCommand`, #399), where
-there is no engine run to defer to. The match is exact text on purpose: a
+nothing ran. That FAIL also carries one line per such command, at the start of
+the line and without markdown, `UNRUNNABLE: <the command as the goal wrote
+it>`; the marker is one constant, `handoff.UnrunnableDoneItemMarker` (in
+`internal/handoff`, because the coordinator imports handoff and the write
+needs it too), rendered into the prompt, and the goal loop reads those lines
+— from the failed node's reply file, `failed/<node-id>.out`, since a FAIL
+registers no artifact — to stop (below, "Goal cycles"). A different command that checks the same thing — a stand-in, a
+re-implementation, a test covering the same rule — never satisfies a done item:
+the item names a command, and only that command running counts. The one
+exception is Codex's with-`--verify-cmd` server-test paragraph (#316, above),
+where the verify command stands in for a done-list command that runs server
+tests. That half is
+one string, `doneListCommandRule`, shared verbatim with the without-command
+paragraph (`finalCheckWithoutVerifyCommand`, #399), where there is no engine run
+to defer to. The match is exact text on purpose: a
 wrapper such as `sh v.sh` whose script runs `make local` does not match a
 done-list `make local`, so the suite runs twice. That is the safe direction and
 must not be "fixed" into a skip — the planner cannot see inside the wrapper, and
@@ -3242,14 +3738,14 @@ off.
     misreport (for example "all checks passed").
   - *Read scope.* **Nothing confines `Read`, `Glob` and `Grep` to the
     worktree or the working directory.** The runner sets the child's working
-    directory (`cmd.Dir = spec.Cwd`, `internal/runner/cli.go:378`) and passes
+    directory (`cmd.Dir = spec.Cwd`, `internal/runner/cli.go:393`) and passes
     the bare tool names as `--allowedTools` and `--tools`
     (`internal/runner/claude_protocol.go:105` and `:108`, built by
     `toolPolicyFor`, `internal/coordinator/coordinator.go:927`), with no path
     scope on the rule and no `--add-dir`; `--setting-sources ""` withholds
-    settings, not files. `childenv.Scrub` (`internal/runner/cli.go:379`)
+    settings, not files. `childenv.Scrub` (`internal/runner/cli.go:394`)
     deletes four API-key variables and nothing else. Under `--runtime codex`
-    the `--sandbox` value (`internal/runner/codex_protocol.go:51`) bounds
+    the `--sandbox` value (`internal/runner/codex_protocol.go:65`) bounds
     writes and the network, not reads, and SECURITY.md already says to treat
     a Codex node's read access to your home directory as unrestricted. So a
     planted admitted fragment can make its read-only node read any file the
@@ -3781,7 +4277,8 @@ the user-supplied `--verify-cmd` string, and does
 
 Trusted code also adds one predicate of its own after validation, and only in
 the stricter direction. A planned node whose `success_check` declares a
-`result_matches` and no `exit_zero` would leave its exit code unchecked —
+`result_matches` or a `result_min_bytes` and no `exit_zero` would leave its
+exit code unchecked —
 exit-zero is the default only while a node declares no check at all
 (`SuccessCheck.IsZero`) — so `coordinator.requireExitZero`
 (`internal/coordinator/exitzero.go`, #371) sets `exit_zero: true` on every such
@@ -3797,9 +4294,15 @@ the re-plan and every goal-loop cycle. A plan that needs nothing keeps its
 spec byte for byte. The change is never silent: `Plan.ExitZeroAdded` records
 the ids, and the plan screen prints one line per node
 (`noteExitZeroAdded`), just before the verify-attachment notes —
-`note: node <id>: exit_zero: true added beside its result_matches (a planned
-check is never weaker than the exit code)`. A hand-written graph is never
-rewritten; its `result_matches` without `exit_zero` stays a lint advisory.
+`note: node <id>: exit_zero: true added beside its result_matches or
+result_min_bytes (a planned check is never weaker than the exit code)`. A
+hand-written graph is never rewritten; its `result_matches` or
+`result_min_bytes` without `exit_zero` stays a lint advisory.
+A planned node whose prompt names both bare words `PASS` and `FAIL` but whose
+`success_check` declares no `result_matches` is refused
+(`validatePlannedNodeVerdictPin`, #470), since nothing would read its FAIL
+reply, and the refusal asks the one repair for `exit_zero: true` beside the
+whole-reply pin, or a prefix verdict for a node that keeps a report.
 
 The general rule, because this class of hole recurs every time the schema grows:
 **every field on `graph.Node` must have an explicit disposition in
@@ -3821,7 +4324,7 @@ turns that rule into a build failure. Current dispositions:
 | `cwd` | rejected |
 | `agent` | **rejected** |
 | `worktree` | **rejected** (the engine would run `git worktree add` on an unreviewed plan's say-so — see "Worktree isolation") |
-| `success_check.verify` | **rejected when planner-authored** (`exit_zero`/`result_matches` allowed; a `result_matches` without `exit_zero` gains `exit_zero: true` after validation, `coordinator.requireExitZero`, #371); trusted code may set it strictly after validation, from the user-supplied `--verify-cmd` string (`coordinator.attachVerifyCommand`, ADR 0016 §2) |
+| `success_check.verify` | **rejected when planner-authored** (`exit_zero`/`result_matches` allowed; a `result_matches` or `result_min_bytes` without `exit_zero` gains `exit_zero: true` after validation, `coordinator.requireExitZero`, #371); trusted code may set it strictly after validation, from the user-supplied `--verify-cmd` string (`coordinator.attachVerifyCommand`, ADR 0016 §2) |
 | `use` | **rejected** — a planner-emitted `use:` would let unreviewed output pick which local file's prompt text, tool grant and verify command get spliced in, and a fragment file in the run's repo is attacker-influencable whenever the repo is untrusted (ADR 0013: trusted code resolves files, the planner never names local resources). Refused at the coordinator's `graph.Parse` boundary |
 | `with` | **rejected** — `use`'s substitution bindings, on the same grounds: dead without a `use:`, and a `with:` on a planned node means the plan tried to reference a fragment at all |
 | `reuse` | constrained — written only by a planned node citing a menu entry: the id of a reusable shape from the menu the plan's prompt showed (ADR 0038), checked against the offered set held from that render, never a re-scan: a file name, a path or an unlisted id is refused, naming the id and listing the menu. The planner picks an id from a menu trusted code built; trusted code resolves the file. A citing node writes no `prompt` and no `allowed_tools` (each is refused beside it), and is exempt from those two emptiness checks and no other; one citing a multi-node shape is also refused any key outside `graph.MultiNodeCitingKeys`, naming the key. **Rejected** when nothing was offered. Validated by admission (`coordinator/reusecatalog.go`, `admitInspection`: no nested `use:` — a nested file's bytes are not pinned by the digest, so a fragment citing another is skipped as `nested use` and nested fragments are not offered in this slice — then prompt-only slots, `allowed_tools` within the read-only set `Read`, `Glob`, `Grep`, no `permission_mode`, no planner-refused field) and by the splice (`coordinator/reusesplice.go`: re-hash, re-admit, `graph.SpliceReuse` refusing pinned bytes that hold a nested `use:` before any nested file is read, then `checkSplicedNodes`, which runs the read-only tool check again and refuses any `permission_mode` on every spliced node). `graph.json` never holds it: the splice replaces it with the resolved node(s) before the save. Legal in a planner reply only: `graph.ParsePlannerReply` lets it through for `validatePlannedNodeReuse`, and `graph.Validate`'s `validateReuseSpliced` refuses it in a graph file, a saved `graph.json` or a resumed run. **Residual:** nothing confines `Read`, `Glob` and `Grep` to the working directory, so a planted admitted fragment can make its read-only node read any file the user can read (e.g. `~/.ssh/config`) into its report, which stays local in the run directory and flows downstream as an artifact path (see "Auto mode", what admission does not bound) |
@@ -3954,6 +4457,17 @@ single-cycle in v1: it calls `planAndExecute` with `singleCycle`
   Fixed markers would be forgeable by the very material they fence: an
   injected artifact could close its own block and speak from apparent
   outside it.
+  Right after the run-outcome line comes an `ENGINE-OBSERVED remote changes`
+  block (ADR 0046 §3.1, guarded run or not), built from the run's remote
+  change record: the entry counts and which parts were compared or guarded
+  outside the fence, every entry and not-compared reason (repository and `gh`
+  text) inside a nonce fence, each line cut to 300 bytes; with no record it is
+  one line saying the remote state is unknown, not "no changes". The block
+  names its guarded and not-guarded parts with the CLI end line's own rule
+  and reasons (`runstate.GuardOfLeg`): a guarded `auto` run reads `guarded:
+  remotes` and `branches` and `pull_requests` not guarded, `auto: no run
+  branches`, and an `attribution unavailable: …` reason reads word for word
+  as on the end line.
   **A node with a `verification` record gets an engine verification block**
   (#332; `cycleEvidence` copies the record into
   `coordinator.NodeVerification`, so the coordinator still does not import
@@ -4098,7 +4612,40 @@ flip an engine-reported failure. Unmet-and-exhausted (or the optional
 declined confirm on a later cycle) exits 1 with the final `remaining`; a
 session-limit pause pauses the whole loop (exit 2, standard resume hint —
 the resumed run completes as an ordinary run; the goal loop does not
-re-enter). The ceiling is rejected at parse without `--max-cycles ≥ 2` — a
+re-enter). A done-list command no planned node can run also ends the loop
+(`StopUnrunnableDoneItem`, `unrunnable_done_item`, #333): when a cycle is
+judged not met, `RunGoal` scans that cycle's sinks (every node when none is
+marked a sink) for lines that start with the `UNRUNNABLE:` marker the
+done-list rule asks the final check node for, and stops if any names a
+command. The marker counts only at the start of a line in the reply of a
+final check that FAILED: only a node whose verdict is FAIL is read, and only
+its own reply, never an artifact — an artifact belongs to a node that passed,
+so a marker line a passing node wrote (a model mistake, or a doing node
+quoting the brief) stops nothing. A failed node
+registers no artifact — `handoff.PersistFailure` writes its reply only to
+`failed/<node-id>.out`. `cycleEvidence` reads that file back, bounded like an
+artifact and located by the same `handoff.FailedOutputPath` that wrote it,
+into `NodeEvidence.FailedReply`. The file is cut twice — head and tail at the
+256 KiB write bound, and head and tail again at the 64 KiB read bound — so a
+marker line in the middle of a long reply would fall in one gap or the other;
+`PersistFailure` therefore copies every line opening with the marker (after
+leading whitespace) to the FRONT of the file before the reply, so they survive
+both cuts. The copied block holds whole lines only, at most 4 KiB of them, and
+counts toward the 256 KiB bound (the reply's excerpt budget shrinks by it); a
+reply with no marker line is written exactly as before, and the duplicate
+lines are harmless because the scan de-duplicates. `NodeEvidence.FailedReply`
+exists for this scan alone: it is never
+shown to the assessor and never reaches another node, so a failed reply still
+reaches a human, never a prompt. Another cycle cannot fix it — the planned node
+allowlist is fixed — so the loop plans none, whatever `--max-cycles` is. The
+marker counts only at the start of a line, trimmed; prose that mentions it
+does not stop anything, and a met goal still stops as `goal_met`. The
+commands, trimmed and de-duplicated, are `GoalResult.UnrunnableCommands`; the
+goal summary prints the reason, each command and the advice to check it with
+`--verify-cmd` instead or start the run with a configuration that allows it,
+and the exit is the unmet-goal exit 1. The assessor is unchanged: the scan is
+the loop's own, over the engine-assembled evidence, and `assessMaterial`
+does not render `FailedReply`. The ceiling is rejected at parse without `--max-cycles ≥ 2` — a
 flag that could never fire would read as a bound that isn't one. When the
 loop ends, the **goal summary** prints below the final ledger: one line per
 cycle (run id, outcome, run total with planning included, assessment cost,
@@ -4198,9 +4745,9 @@ for the 1.0.0 gate; an `auto --interview` graph does (ADR 0044 §2.4).
   type NodeOutcome struct { SessionID, Result string; TotalCostUSD float64; ExitCode int; FailureCause string; BudgetExhausted, SessionLimited bool }
   ```
   - `CLIRunner` (prod): builds argv, SCRUBS ANTHROPIC_API_KEY/AUTH_TOKEN,
-    execs under context, parses JSON. One of the exactly four objects that
+    execs under context, parses JSON. One of the exactly five objects that
     spawn a process (the others: `ShellVerifier`, `worktree.GitManager`,
-    `browser.ExecOpener`).
+    `browser.ExecOpener`, `remote.GHRunner`).
   - `FakeRunner` (tests): scripted `map[key]NodeOutcome` keyed by the
     invocation (`NodeInvocation` has no id field; the key defaults to
     `spec.Prompt`, and tests set each node's prompt equal to its id so the
@@ -4279,7 +4826,8 @@ for the 1.0.0 gate; an `auto --interview` graph does (ADR 0044 §2.4).
   disagree about it. A FAIL carries none — its cause is in `DETAIL`.
 
 Node lifecycle: Scheduler ready → Handoff.ResolveInputs → NodeRunner.Run →
-exit_zero → result_matches → Verifier.Verify → pass: Handoff.PersistOutput →
+exit_zero → result_min_bytes → result_matches → Verifier.Verify → pass:
+Handoff.PersistOutput →
 budget_usd check → pass: RunState.RecordNode + RunLedger.Record + enqueue
 dependents; fail (any check, Verifier, OR budget): retry or Record(FAIL) +
 cancel if halt; gate pause: drain in flight, snapshot, exit 2. Output is
@@ -4332,11 +4880,12 @@ cmd/oh-my-graph/{main,flags,argslot,init,resume,gateresume,runs,show,watch,serve
 internal/graph/{graph,validate,feedback,feedback_reach,fragment}.go + _test + testdata/{pre-migration,golden}/  Graph/Node value objects, YAML, DAG validation, ReadyGiven, feedback edges + the advisory sweep for an arc that misses a fan-in producer (feedback_reach.go — advisory on purpose; ADR 0010's alternatives record why the escalation is neither sound nor complete), and the load-time fragment resolver (LoadFile/LintLoadFile, one read per path — ADR 0013)
 internal/schedule/{scheduler,errors,feedback,retryfeedback}.go + _test  ready-set engine (drives FakeRunner — keystone) + typed errors + the bounded runtime re-run of a feedback edge (ADR 0010) + the fenced, one-deep quote of the attempt a retry repeats (retryfeedback.go — ADR 0020)
 internal/runner/{runner,runtime,cli,claude_protocol,codex_protocol,preflight,sessionlimit,fake}.go + build-tagged procgroup_{unix,windows}.go + _test  interface + ToolPolicy + CLIRunner(ENV SCRUB) + the one runtime selection (runtime.go — ADR 0025) + the two protocols beneath it, each owning binary/argv/session/output (claude_protocol.go mints the session id before spawn, codex_protocol.go learns its thread id from thread.started) + the per-runtime graph preflight (preflight.go) + the subscription session-limit recognizer (sessionlimit.go — ADR 0009, one pattern per limit sentence: two for Claude, one for Codex, asked through cliProtocol.isLimitCause) + FakeRunner
-internal/verify/{verify,shell,pin,fake}.go + build-tagged {shell,procgroup}_{unix,windows}.go + _test  Verifier seam — ShellVerifier is the second of the four exec seams (ADR 0002); PinningVerifier, the `--verify-cmd` file pins (pin.go — #363)
+internal/verify/{verify,shell,pin,fake}.go + build-tagged {shell,procgroup}_{unix,windows}.go + _test  Verifier seam — ShellVerifier is the second of the five exec seams (ADR 0002); PinningVerifier, the `--verify-cmd` file pins (pin.go — #363)
 internal/worktree/{worktree,git,fake}.go + _test  worktree Provider seam — GitManager is the third exec seam (ADR 0005): per-run managed checkouts + work-preserving cleanup
 internal/browser/{browser,exec,fake}.go + build-tagged argv_{darwin,unix,windows}.go + _test  browser Opener seam — ExecOpener is the fourth exec seam (ADR 0006): default-browser launch, wired behind run/auto's TTY gate
-internal/invariants/exec_seam_test.go          test-only: asserts only the four exec seams' files import os/exec — 8 files, since a seam's platform-specific procgroup files belong to it (a ninth importer fails CI — ADR 0002/0005/0006). A separate, shorter list names the 4 spawn CALL SITES (one per seam, procgroup files excluded — they mutate an already-built *exec.Cmd) and asserts each scrubs its child env through internal/childenv
-internal/childenv/childenv.go + _test          the shared "delete billing-switching vars" child-env policy (all four spawners)
+internal/remote/{gh,fake,redact}.go + _test    PRLister seam — GHRunner is the fifth exec seam (ADR 0046): the one fixed, read-only `gh pr list` of the remote snapshot's open-PR part; FakePRLister; the credential redaction the remote snapshot applies to URLs and reasons
+internal/invariants/exec_seam_test.go          test-only: asserts only the five exec seams' files import os/exec — 9 files, since a seam's platform-specific procgroup files belong to it (a tenth importer fails CI — ADR 0002/0005/0006/0046). A separate, shorter list names the 5 spawn CALL SITES (one per seam, procgroup files excluded — they mutate an already-built *exec.Cmd) and asserts each scrubs its child env through internal/childenv
+internal/childenv/childenv.go + _test          the shared "delete billing-switching vars" child-env policy (all five spawners)
 internal/fence/fence.go + _test                the shared data fence: a per-call crypto/rand nonce for both markers of any quote of untrusted text into a prompt, plus the head+tail bound on the quoted material. Its callers live in coordinator, schedule, handoff and interview, and their number is stated in fence.go alone — internal/invariants counts the real ones repo-wide against that one sentence, so a second copy here would be a number nothing checks
 internal/conventions/conventions.go + _test   `auto --conventions` (ADR 0041): read and validate the operator's named files whole or refuse them, render the ordinal+basename prefix, stage it as the run directory's conventions.md, and re-check that copy's SHA-256 for `resume`. Spawns nothing; the scheduler applies the prefix (Options.Conventions)
 internal/interview/interview.go + _test       `auto --interview` and `design` (ADR 0044): the five-question loop over an injected Asker (the package imports no runner), the QUESTION:/ENOUGH reply grammar, the repeat test, the nonce-fenced planner prefix (Render), staging it as interview.md and re-checking that copy's SHA-256 for `resume` (Stage/LoadStaged). Spawns nothing; the coordinator applies the prefix to the planner prompt alone (WithInterviewPrefix)

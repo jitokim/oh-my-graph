@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git clean:*)",
+      "Bash(git restore:*)",
+      "Edit(**/*_acceptance_test.go)",
+      "Write(**/*_acceptance_test.go)",
+      "Edit(**/testdata/acceptance/**)",
+      "Write(**/testdata/acceptance/**)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PROJECT_DIR\"/scripts/check.sh",
+            "timeout": 900
+          }
+        ]
+      }
+    ]
+  }
+}

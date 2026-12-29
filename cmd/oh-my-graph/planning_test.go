@@ -12,6 +12,7 @@ import (
 	"github.com/jitokim/oh-my-graph/internal/coordinator"
 	"github.com/jitokim/oh-my-graph/internal/runfeed"
 	"github.com/jitokim/oh-my-graph/internal/runner"
+	"github.com/jitokim/oh-my-graph/internal/runstate"
 	"github.com/jitokim/oh-my-graph/internal/runstatus"
 	"github.com/jitokim/oh-my-graph/internal/serve"
 )
@@ -788,12 +789,24 @@ func TestPlanAndExecuteCycles_EveryCyclesPlanningPhaseIsVisible(t *testing.T) {
 // invariant, and the NARROW version is the whole invariant. An exit code is the
 // writer's answer about the process it just ran; a status is a reader's answer
 // about a directory on disk. Where they can be made to agree, the agreement is
-// asserted rather than assumed — and where they cannot, the next test says so.
+// asserted rather than assumed — and where they cannot, the goal-loop test
+// below says so. A leg that closes failed reads FAIL whatever its node count,
+// guarded or not (ADR 0046 §5.1, #434), and the table pins both: an interrupt
+// during the after remote snapshot of a leg whose every node had already passed
+// exits 1 and reads FAIL, as does the same interrupt on a guarded leg.
 func TestExitCode_AgreesWithTheStatusForASingleRunInvocation(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		graph      string
-		outcomes   map[string]runner.NodeOutcome
+		name     string
+		graph    string
+		outcomes map[string]runner.NodeOutcome
+		// interruptAfter lands a Ctrl-C on the leg's after remote snapshot
+		// (#410): the leg ends interrupted, not paused.
+		interruptAfter bool
+		// guarded runs the leg under --forbid-remote-changes.
+		guarded bool
+		// forbidden runs the leg under --forbid-remote-changes with a remote
+		// added during it, a forbidden entry (ADR 0046 §5.1).
+		forbidden  bool
 		wantExit   int
 		wantStatus runstatus.Status
 	}{
@@ -818,17 +831,65 @@ func TestExitCode_AgreesWithTheStatusForASingleRunInvocation(t *testing.T) {
 			wantExit:   2,
 			wantStatus: runstatus.Paused,
 		},
+		{
+			// A leg that closes failed reads FAIL whatever the node count, so
+			// an interrupt that turned a passed leg into an exit 1 reads FAIL
+			// too (#434).
+			name:           "every node passed and an interrupt landed on an unguarded leg's after snapshot",
+			graph:          `{"name":"g","nodes":[{"id":"a","prompt":"a"}]}`,
+			outcomes:       map[string]runner.NodeOutcome{"a": {SessionID: "s", Result: "PASS", ExitCode: 0}},
+			interruptAfter: true,
+			wantExit:       1,
+			wantStatus:     runstatus.Fail,
+		},
+		{
+			// ...and so does the same interrupt on a guarded leg (ADR 0046
+			// §5.1): the guard is not a fact the status reads.
+			name:           "every node passed and an interrupt landed on a guarded leg's after snapshot",
+			graph:          `{"name":"g","nodes":[{"id":"a","prompt":"a"}]}`,
+			outcomes:       map[string]runner.NodeOutcome{"a": {SessionID: "s", Result: "PASS", ExitCode: 0}},
+			interruptAfter: true,
+			guarded:        true,
+			wantExit:       1,
+			wantStatus:     runstatus.Fail,
+		},
+		{
+			// ADR 0046 §5.1 amends §2.6: exit 1 or 6 <-> FAIL. Every node
+			// passed, and the run still reads FAIL.
+			name:       "every node passed and a guarded leg observed a forbidden remote change",
+			graph:      `{"name":"g","nodes":[{"id":"a","prompt":"a"}]}`,
+			outcomes:   map[string]runner.NodeOutcome{"a": {SessionID: "s", Result: "PASS", ExitCode: 0}},
+			forbidden:  true,
+			wantExit:   6,
+			wantStatus: runstatus.Fail,
+		},
+		{
+			name:           "a gate paused it and an interrupt landed on the after snapshot",
+			graph:          `{"name":"g","nodes":[{"id":"a","prompt":"a"},{"id":"approve","type":"gate","depends_on":["a"]}]}`,
+			outcomes:       map[string]runner.NodeOutcome{"a": {SessionID: "s", Result: "PASS", ExitCode: 0}},
+			interruptAfter: true,
+			wantExit:       1,
+			wantStatus:     runstatus.Fail,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateRunHome(t)
 			runID := "run-exit"
 			g := mustParse(t, tc.graph)
 			fake := runner.NewFakeRunner(tc.outcomes)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.interruptAfter {
+				useRemoteObserver(t, &afterSnapshotInterrupter{FakeRemoteObserver: originObserver(), interrupt: cancel}, remoteBaseSHA)
+			}
+			if tc.forbidden {
+				useRemoteObserver(t, &addingRemoteObserver{FakeRemoteObserver: originObserver()}, remoteBaseSHA)
+			}
 
 			var runErr error
 			captureStdout(t, func() {
-				runErr = executeGraph(context.Background(), runID, g, fake,
-					commonRunFlags{inputs: inputFlag{}}, nil, 0, "g.yaml", []byte(tc.graph), false, nil, nil, nil)
+				runErr = executeGraph(ctx, runID, g, fake,
+					commonRunFlags{inputs: inputFlag{}, forbidRemoteChanges: tc.guarded || tc.forbidden}, nil, 0, "g.yaml", []byte(tc.graph), false, nil, nil, nil)
 			})
 			if got := exitCodeForError(runErr); got != tc.wantExit {
 				t.Errorf("exit code = %d, want %d (error %v)", got, tc.wantExit, runErr)
@@ -840,6 +901,89 @@ func TestExitCode_AgreesWithTheStatusForASingleRunInvocation(t *testing.T) {
 			if status != tc.wantStatus {
 				t.Errorf("status = %v, want %v", status, tc.wantStatus)
 			}
+		})
+	}
+}
+
+// TestExitCode_AgreesWithTheStatusWhenAResumedLegIsInterruptedInItsStartSnapshot
+// is the table above for a resumed leg a Ctrl-C ends in its before remote
+// snapshot (#433). Nothing the leg decided is saved, so the run reads as it
+// did: still paused at its gate after --approve, --reject, or a
+// --retry-failed of a run paused at one — exit 2, as the pause — and FAIL
+// after a --retry-failed of a run paused at no gate — exit 1, as the
+// interrupt.
+func TestExitCode_AgreesWithTheStatusWhenAResumedLegIsInterruptedInItsStartSnapshot(t *testing.T) {
+	gated := `{"name":"g","nodes":[
+		{"id":"a","prompt":"a"},
+		{"id":"approve","type":"gate","depends_on":["a"]},
+		{"id":"ship","prompt":"ship","depends_on":["approve"]}]}`
+	// continue-on-fail lets the gate pause beside the failed flaky, so the
+	// run holds a failure to retry and a pending gate at once.
+	failedAndGated := `{"name":"g","nodes":[
+		{"id":"approve","type":"gate"},
+		{"id":"flaky","prompt":"flaky","success_check":{"exit_zero":true}},
+		{"id":"ship","prompt":"ship","depends_on":["approve"]}]}`
+	failed := `{"name":"g","nodes":[{"id":"flaky","prompt":"flaky","success_check":{"exit_zero":true}}]}`
+	outcomes := map[string]runner.NodeOutcome{
+		"a":     {SessionID: "s", Result: "PASS", ExitCode: 0},
+		"flaky": {SessionID: "s", Result: "nope", ExitCode: 1},
+		"ship":  {SessionID: "s", Result: "PASS", ExitCode: 0},
+	}
+	for _, tc := range []struct {
+		name           string
+		graph          string
+		continueOnFail bool
+		resume         []string
+		// unsaved names the decision the still-paused line says was not
+		// saved; "" when the run is paused at no gate and says nothing.
+		unsaved    string
+		wantExit   int
+		wantStatus runstatus.Status
+	}{
+		{"resume --approve", gated, false, []string{"--approve", "approve"}, "approval", 2, runstatus.Paused},
+		{"resume --reject", gated, false, []string{"--reject", "approve"}, "rejection", 2, runstatus.Paused},
+		{"resume --retry-failed of a run paused at a gate", failedAndGated, true, []string{"--retry-failed"}, "retry", 2, runstatus.Paused},
+		{"resume --retry-failed of a run paused at no gate", failed, false, []string{"--retry-failed"}, "", 1, runstatus.Fail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateRunHome(t)
+			runID := "run-exit"
+			useRemoteObserver(t, originObserver(), remoteBaseSHA)
+			fake := runner.NewFakeRunner(outcomes)
+			captureStdout(t, func() {
+				_ = executeGraph(context.Background(), runID, mustParse(t, tc.graph), fake,
+					commonRunFlags{inputs: inputFlag{}, continueOnFail: tc.continueOnFail}, nil, 0, "g.yaml", []byte(tc.graph), false, nil, nil, nil)
+			})
+			firstCalls := len(fake.Calls())
+
+			useRemoteObserver(t, &interruptingObserver{FakeRemoteObserver: originObserver(), interrupt: sigint(t), during: true}, remoteBaseSHA)
+			var runErr error
+			out := captureStdout(t, func() {
+				runErr = executeResume(parseResumeFlags(t, append([]string{runID}, tc.resume...)), fake, nil)
+			})
+			if !errors.Is(runErr, context.Canceled) {
+				t.Fatalf("err = %v, want the interrupt as its cause", runErr)
+			}
+			if calls := fake.Calls(); len(calls) != firstCalls {
+				t.Errorf("nodes ran after the interrupt: %v", calls[firstCalls:])
+			}
+			if got := exitCodeForError(runErr); got != tc.wantExit {
+				t.Errorf("exit code = %d, want %d (error %v)", got, tc.wantExit, runErr)
+			}
+			status, err := runstatus.Of(runDirFor(runID))
+			if err != nil {
+				t.Fatalf("runstatus.Of: %v", err)
+			}
+			if status != tc.wantStatus {
+				t.Errorf("status = %v, want %v", status, tc.wantStatus)
+			}
+			if tc.unsaved == "" {
+				if runErr.Error() != "context canceled" || strings.Contains(out, "still paused") || strings.Contains(out, "Resume with") {
+					t.Errorf("a run paused at no gate ended as a pause (err %v):\n%s", runErr, out)
+				}
+				return
+			}
+			assertStillPausedPrinted(t, out, tc.unsaved, runID, "approve", `"approve"`)
 		})
 	}
 }
@@ -889,6 +1033,58 @@ func TestExitCode_DoesNotAgreeWithStatusForTheGoalLoop(t *testing.T) {
 		if status != runstatus.Pass {
 			t.Errorf("cycle run %s = %v, want %v — every cycle's WORK passed", name, status, runstatus.Pass)
 		}
+	}
+}
+
+// TestExitCode_AgreesWithTheStatusWhenAnInterruptLandsOnAPassedLegsAfterSnapshot
+// is the case that used to be the one single-run exception to ADR 0023 §2.6
+// (#410, #434). A Ctrl-C during the after remote snapshot of an unguarded leg
+// ends it interrupted — exit 1, run_finished "failed" — while state.json holds
+// every node PASS. The closed leg's failed outcome answers before the node
+// count, so the run reads FAIL, as its exit says. It pins the stream and the
+// snapshot as well as the status, so the agreement is the rule's and not an
+// accident of a missing record.
+func TestExitCode_AgreesWithTheStatusWhenAnInterruptLandsOnAPassedLegsAfterSnapshot(t *testing.T) {
+	isolateRunHome(t)
+	runID := "run-exit"
+	graphJSON := `{"name":"g","nodes":[{"id":"a","prompt":"a"}]}`
+	fake := runner.NewFakeRunner(map[string]runner.NodeOutcome{"a": {SessionID: "s", Result: "PASS", ExitCode: 0}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	obs := &afterSnapshotInterrupter{FakeRemoteObserver: originObserver(), interrupt: cancel}
+	useRemoteObserver(t, obs, remoteBaseSHA)
+
+	var runErr error
+	captureStdout(t, func() {
+		runErr = executeGraph(ctx, runID, mustParse(t, graphJSON), fake,
+			commonRunFlags{inputs: inputFlag{}}, nil, 0, "g.yaml", []byte(graphJSON), false, nil, nil, nil)
+	})
+	if obs.remotesCalls != 2 {
+		t.Fatalf("Remotes ran %d times, want twice: the interrupt must land on the after snapshot", obs.remotesCalls)
+	}
+	if got := exitCodeForError(runErr); got != 1 {
+		t.Errorf("exit code = %d, want 1, an interrupted leg's (error %v)", got, runErr)
+	}
+	leg, err := runfeed.LastLeg(filepath.Join(runDirFor(runID), runfeed.FileName))
+	if err != nil {
+		t.Fatalf("runfeed.LastLeg: %v", err)
+	}
+	if leg.LastOutcome != runfeed.OutcomeFailed {
+		t.Errorf("run_finished outcome = %q, want %q: the leg ended interrupted", leg.LastOutcome, runfeed.OutcomeFailed)
+	}
+	snap, err := runstate.Load(filepath.Join(runDirFor(runID), runstate.SnapshotFileName))
+	if err != nil {
+		t.Fatalf("runstate.Load: %v", err)
+	}
+	if rec := snap.Nodes["a"]; rec.Verdict != runstate.VerdictPass {
+		t.Errorf("node a's verdict = %q, want %q: every node passed before the interrupt", rec.Verdict, runstate.VerdictPass)
+	}
+	status, err := runstatus.Of(runDirFor(runID))
+	if err != nil {
+		t.Fatalf("runstatus.Of: %v", err)
+	}
+	if status != runstatus.Fail {
+		t.Errorf("status = %v, want %v, as the exit 1 says", status, runstatus.Fail)
 	}
 }
 

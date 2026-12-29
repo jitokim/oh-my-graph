@@ -12,6 +12,7 @@ import (
 	"github.com/jitokim/oh-my-graph/internal/browser"
 	"github.com/jitokim/oh-my-graph/internal/coordinator"
 	"github.com/jitokim/oh-my-graph/internal/fence"
+	"github.com/jitokim/oh-my-graph/internal/handoff"
 	"github.com/jitokim/oh-my-graph/internal/interview"
 	"github.com/jitokim/oh-my-graph/internal/runfeed"
 	"github.com/jitokim/oh-my-graph/internal/runner"
@@ -71,6 +72,10 @@ func planAndExecuteCycles(ctx context.Context, out io.Writer, coord *coordinator
 	// about once per loop: the binding is the same invocation's on every
 	// cycle, so a second line about it would only repeat the first.
 	warnedInputs := make(map[string]bool)
+	// Each cycle's forbidden remote change (ADR 0046 §5.1), by run id. The
+	// loop feeds it to the assessor as a failed run, and goalExit reads the
+	// final cycle's back so the goal exits 6 naming it, as `run` does.
+	forbiddenRuns := make(map[string]*RemoteChangeForbiddenError)
 
 	onCyclePlanning := func(cycle int) error {
 		// The previous cycle's leg is closed by its own executeGraph; closing
@@ -153,6 +158,10 @@ func planAndExecuteCycles(ctx context.Context, out io.Writer, coord *coordinator
 			// executeGraph already printed the resume hint.
 			return coordinator.CycleEvidence{}, runErr
 		}
+		var forbidden *RemoteChangeForbiddenError
+		if errors.As(runErr, &forbidden) {
+			forbiddenRuns[runID] = forbidden
+		}
 		return cycleEvidence(runID, plan, runErr == nil)
 	}
 
@@ -205,18 +214,21 @@ func planAndExecuteCycles(ctx context.Context, out io.Writer, coord *coordinator
 		}
 		return noteRejectedPlan(out, planDirFor(newRunID()), err)
 	}
-	return goalExit(out, result)
+	return goalExit(out, result, forbiddenRuns)
 }
 
 // isRunFailure reports whether err is the scheduler saying "this run
 // completed, and it failed" — *schedule.HaltError or *schedule.RunFailedError
-// — as opposed to a pause or an infrastructure error. A failed cycle still
-// iterates: its failure detail is precisely what the next plan needs to route
-// around (ADR 0011 §2).
+// — or a guarded leg's forbidden remote change (*RemoteChangeForbiddenError,
+// which ADR 0046 §3.1 feeds the assessor as a failed run), as opposed to a
+// pause or an infrastructure error. A failed cycle still iterates: its
+// failure detail is precisely what the next plan needs to route around (ADR
+// 0011 §2).
 func isRunFailure(err error) bool {
 	var halt *schedule.HaltError
 	var failed *schedule.RunFailedError
-	return errors.As(err, &halt) || errors.As(err, &failed)
+	var forbidden *RemoteChangeForbiddenError
+	return errors.As(err, &halt) || errors.As(err, &failed) || errors.As(err, &forbidden)
 }
 
 // cycleEvidence assembles the assessor's engine-produced material by
@@ -235,7 +247,16 @@ func isRunFailure(err error) bool {
 // cannot be read back contributes its verdict without content rather than
 // failing the assessment. A node's engine verification record (#332) is
 // carried across as-is, so the assessor can see what the engine itself
-// observed of the node's success_check.verify.
+// observed of the node's success_check.verify. A FAILED node registers no
+// artifact, so its own reply — handoff.PersistFailure's failed/<node-id>.out,
+// located by the same handoff.FailedOutputPath that wrote it — is read, with
+// the same bound, into FailedReply, used only to find the UNRUNNABLE: marker a
+// failed final check writes (#333); the assessor never renders it, and it
+// never reaches another node. The read's head+tail cut can drop the middle of
+// a long reply, and the write's own 256 KiB cut can too, so a marker line in
+// the middle would be lost to one or the other — PersistFailure copies every
+// marker line to the front of the file, whose first bytes survive both cuts,
+// and this read stays as it is.
 func cycleEvidence(runID string, plan coordinator.Plan, runPassed bool) (coordinator.CycleEvidence, error) {
 	snap, err := runstate.Load(filepath.Join(runDirFor(runID), stateFileName))
 	if err != nil {
@@ -247,6 +268,15 @@ func cycleEvidence(runID string, plan coordinator.Plan, runPassed bool) (coordin
 		RunCostUSD:     plan.CostUSD,
 		RunCostUnknown: plan.CostUnknown,
 		Usage:          plan.Usage,
+		// The run's remote change record and its guard flag, for the
+		// ENGINE-OBSERVED remote changes block (ADR 0046 §3.1); nil on a run
+		// from before the record existed, which the block says in one line.
+		RemoteChanges:       snap.RemoteChanges,
+		ForbidRemoteChanges: snap.ForbidRemoteChanges,
+		// An auto run's planned nodes create no run branch, by the test the
+		// leg's own withoutRunBranches makes, so the block names the parts
+		// not guarded as the end line does.
+		NoRunBranches: len(snap.ToolPolicies) > 0,
 	}
 	// A sink is a node no other node depends on; the assessor budgets those first (#408).
 	dependedOn := make(map[string]bool)
@@ -289,6 +319,11 @@ func cycleEvidence(runID string, plan coordinator.Plan, runPassed bool) (coordin
 		if rec.ArtifactPath != "" {
 			if content, readErr := readArtifactBounded(rec.ArtifactPath); readErr == nil {
 				nodeEvidence.Artifact = content
+			}
+		}
+		if rec.Verdict == runstate.VerdictFail {
+			if reply, readErr := readArtifactBounded(handoff.FailedOutputPath(runDirFor(runID), node.ID)); readErr == nil {
+				nodeEvidence.FailedReply = reply
 			}
 		}
 		evidence.Nodes = append(evidence.Nodes, nodeEvidence)
@@ -439,6 +474,9 @@ func printGoalSummary(w io.Writer, goal string, result coordinator.GoalResult, l
 			c.Cycle, c.RunID, outcome, formatCost(c.RunCostUSD, c.RunCostUnknown), formatCost(c.Assessment.CostUSD, c.Assessment.CostUnknown), verdict)
 	}
 	if loopErr == nil {
+		if result.Stop == coordinator.StopUnrunnableDoneItem {
+			printUnrunnableCommands(w, result.UnrunnableCommands)
+		}
 		fmt.Fprintf(w, "GOAL TOTAL: %s across %d cycle(s)\n", formatCost(total, anyUnknown), len(result.Cycles))
 		if usage != (runner.TokenUsage{}) {
 			fmt.Fprintf(w, "GOAL TOKENS: %s\n", formatUsage(usage))
@@ -474,6 +512,18 @@ func printGoalSummary(w io.Writer, goal string, result coordinator.GoalResult, l
 	}
 }
 
+// printUnrunnableCommands is the goal summary's StopUnrunnableDoneItem block
+// (#333): the stop reason, each done-list command the final check named as
+// unrunnable, and what to do instead, since another cycle could not run it.
+// The commands are a node's own reply, so each is terminal-sanitised (#349).
+func printUnrunnableCommands(w io.Writer, commands []string) {
+	fmt.Fprintf(w, "  stopped: %s — the final check named a done-list command no planned node can run\n", coordinator.StopUnrunnableDoneItem)
+	for _, command := range commands {
+		fmt.Fprintf(w, "    unrunnable: %s\n", fence.SanitizeTerminalLine(command))
+	}
+	fmt.Fprintln(w, "  No planned node can run it; check it with --verify-cmd instead, or start the run with a configuration that allows it.")
+}
+
 func addTokenUsage(a, b runner.TokenUsage) runner.TokenUsage {
 	a.InputTokens += b.InputTokens
 	a.CachedInputTokens += b.CachedInputTokens
@@ -489,7 +539,32 @@ func addTokenUsage(a, b runner.TokenUsage) runner.TokenUsage {
 // Every other clean stop is the unmet-goal exit (1), with the final
 // `remaining` in the error. The one nil-without-goal-met case is a declined
 // cycle-1 plan, which is today's "plan discarded", not a failed goal.
-func goalExit(w io.Writer, result coordinator.GoalResult) error {
+//
+// A final cycle whose run failed on a forbidden remote change (forbidden,
+// keyed by run id) turns any of those stops but a decline into exit 6, the
+// error naming the change as `run`'s does (ADR 0046 §5.1). A non-final
+// cycle's forbidden change is only a failed run the loop iterated past: the
+// final cycle decides the exit. A declined plan is the final cycle and ran
+// nothing, so it never exits 6.
+func goalExit(w io.Writer, result coordinator.GoalResult, forbidden map[string]*RemoteChangeForbiddenError) error {
+	err := goalStopError(w, result)
+	if err == nil || result.Stop == coordinator.StopDeclined || len(result.Cycles) == 0 {
+		return err
+	}
+	final := result.Cycles[len(result.Cycles)-1]
+	f, ok := forbidden[final.RunID]
+	if !ok {
+		return err
+	}
+	if result.Stop == coordinator.StopGoalMet {
+		return fmt.Errorf("%v: %w", err, f)
+	}
+	return fmt.Errorf("%v; the final cycle's run FAILED (run %s): %w", err, final.RunID, f)
+}
+
+// goalStopError is goalExit's mapping of each stop, before a final cycle's
+// forbidden remote change is added to it.
+func goalStopError(w io.Writer, result coordinator.GoalResult) error {
 	switch result.Stop {
 	case coordinator.StopGoalMet:
 		final := result.Cycles[len(result.Cycles)-1]
@@ -508,6 +583,9 @@ func goalExit(w io.Writer, result coordinator.GoalResult) error {
 	case coordinator.StopBudgetUnmeasurable:
 		return fmt.Errorf("goal not met: the goal budget can no longer be measured — %s, so the ceiling cannot be evaluated (ADR 0025); %s",
 			unmeasurableCause(result), finalRemaining(result))
+	case coordinator.StopUnrunnableDoneItem:
+		return fmt.Errorf("goal not met: cycle %d's final check named a done-list command no planned node can run, so another cycle cannot fix it; %s",
+			len(result.Cycles), finalRemaining(result))
 	default: // StopCyclesExhausted
 		return fmt.Errorf("goal not met after %d cycle(s); %s", len(result.Cycles), finalRemaining(result))
 	}

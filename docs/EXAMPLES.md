@@ -47,7 +47,7 @@ read that persisted runtime; passing a different explicit value is an error.
 | `design "<goal>" --out <file>` | The `--interview` questions, then one planner call, then the graph written to `<file>` as YAML and linted. **Never runs it** — review it, then `run` it. Refuses an existing `--out` and `--conventions` before any spend — see [ending in a file](#ending-in-a-file-design) (ADR 0044). |
 | `lint <graph.yaml>` | Statically validate a graph file, reporting every problem at once. Read-only, zero cost. |
 | `chat` | Interactive REPL (prototype): conversational turns are answered, task-shaped turns are planned into a graph and run. Takes `--no-agent-mapping`, `--no-agent <name>`, `--no-skill-activation` and `--no-reuse`, meaning what they mean on `auto`. |
-| `resume <run-id> ((--approve \| --reject) <gate-id> \| --retry-failed)` | Resume a run: decide the gate it is paused at, or `--retry-failed` to salvage a failed run — passed nodes' results are kept and only the failed and cancelled nodes re-execute. Takes `--concurrency N`, `--no-web` and `--no-skill-activation`. An auto run started with `--verify-cmd 'CMD'` takes it here too (with `--verify-timeout D`): the resumed leg's build evidence comes from you, never from the run directory, and a resume without it is refused. |
+| `resume <run-id> ((--approve \| --reject) <gate-id> \| --retry-failed)` | Resume a run: decide the gate it is paused at, or `--retry-failed` to salvage a failed run — passed nodes' results are kept and only the failed and cancelled nodes re-execute. Takes `--concurrency N`, `--no-web` and `--no-skill-activation`. An auto run started with `--verify-cmd 'CMD'` takes it here too (with `--verify-timeout D`): the resumed leg's build evidence comes from you, never from the run directory, and a resume without it is refused. A run started with `--forbid-remote-changes` stays guarded on every resumed leg, read from its `state.json`; `resume` has no flag to change that. |
 | `runs list [--show-skipped] [--exit-in-flight]` | List runs, newest first: graph name, node count, cost, token counts, status (`PLANNING`, `RUNNING`, `PASS`, `FAIL`, `PAUSED`, `ABANDONED`), plus a total. `--exit-in-flight` gives the same walk's answer to a **machine**, on the exit code and not in the table: **4** while any listed run is `PLANNING` or `RUNNING`, **0** when none is, **1** if the corpus could not be read — see [waiting for everything to settle](#waiting-for-everything-to-settle) below. Under the total, one line of coverage — how many runs are shown out of how many directories were found, and how many were skipped under which reason — printed whether or not anything was skipped, so a complete table says it is complete. A run directory this build cannot READ (a corrupt file, or a snapshot from an incompatible schema) is skipped rather than listed, because there is nothing honest to put in its cells; `--show-skipped` names each one and quotes the reader's own reason, one line each on stderr. Read-only. |
 | `show <run-id>` | Print one run's status and its per-node ledger (session, cost, verdict, duration) with the total. Where the status cannot be derived, the run is named above the table in the same words `runs list --show-skipped` uses for it — the table still prints, because the snapshot loaded. Read-only. |
 | `watch <run-id>` | Tail a run's event stream as plain text, `tail -f` style. A run whose status cannot be derived (typically a snapshot from an incompatible schema) is named on stderr in those same words instead of the status line, and the tail runs on. Read-only. |
@@ -56,13 +56,49 @@ read that persisted runtime; passing a different explicit value is an error.
 
 `run` and `auto` share `--input k=v` (repeatable), `--input-file <path>`
 (repeatable; see [inputs from a file](#inputs-from-a-file---input-file)), `--concurrency N` (ceiling
-10), `--continue-on-fail`, and `--no-web` (do not serve or open the web live
-view for this run). Both print a live per-node feed as the graph executes, then
+10), `--continue-on-fail`, `--forbid-remote-changes`, and `--no-web` (do not
+serve or open the web live view for this run).
+
+`--forbid-remote-changes` (ADR 0046) turns the remote change record — what the
+engine saw change on the invocation repository's remotes, remote branches and
+open pull requests before and after each leg, always printed after the ledger
+— into a guard: a new branch or pull request at a commit this run made, or a
+new remote, fails the run with **exit 6**, and the run reads `FAIL` even with
+every node `PASS`. Nothing else fails it: a push onto a branch that already
+existed (`main` included), an updated pull request, and anything changed
+between legs are reported only
+([LIMITATIONS](LIMITATIONS.md#known-limitations)). A part the engine could not
+read (no usable `gh`, say) is named at launch and again in the summary, `PR
+part not guarded: <reason>`, and is not guarded; the run still starts. A node
+that changes or breaks the repository's own config does not redirect the end
+read: that read then goes through each remote's start URL from an empty
+directory outside the repository. A node that makes that config unreadable,
+makes the attribution check's own git read fail, or writes `.git/shallow`,
+leaves its own push unattributed: the run is not failed for it, and the
+summary names the branches and pull requests not guarded, `attribution
+unavailable: repository config unreadable` (only when the config could not
+be read), `attribution unavailable: attribution check read failed` (any other
+failure of the check's own git read, a timeout say) or `attribution
+unavailable: shallow boundary changed`. The flag
+is recorded in `state.json` (schema 5), so `resume` guards every later leg and
+has no flag to turn it off. A leg that pauses while holding a forbidden change
+exits 6 too, its pause withdrawn: continue it with `resume --retry-failed`. Both print a live per-node feed as the graph executes, then
 a cost ledger. A graph can also declare the failure policy itself with
 graph-level `on_fail: continue` (default `halt`) — the right setting for a batch
 of independent lanes, where one lane's failure should not cancel the others'
 in-flight work. The flag ORs with the field: either saying continue means
 continue.
+
+A leg that ends with uncommitted changes in the invocation repository's
+working tree — every `run`, each `auto` cycle's run and each `resume` leg —
+prints one more line after the ledger, beside the remote change record:
+`working tree: 3 files changed, uncommitted (a.go, b.go, c.go)` (`1 file` for
+one; the first five paths, then `, …`). The paths are what `git status
+--porcelain` lists, and they are recorded as `working_tree` in `state.json`, so
+`show <run-id>` prints the same line later, even after the work was committed.
+It is visibility only: a run can `PASS` with its work left uncommitted, and the
+line changes no verdict and no exit code. A clean tree prints nothing
+([#455](https://github.com/jitokim/oh-my-graph/issues/455)).
 
 **What those six statuses mean, and how a live run is told from one whose
 process died**, is the run feed's own rule — one shared derivation behind `runs
@@ -165,8 +201,9 @@ plus, for a `handoff: session` node, a `cwd`/`worktree` that differs from
 its session-parent's, or a `retry` block (a retried attempt starts cold) —
 plus, for any node, a verdict nothing reads: a prompt that demands a token
 (`START your reply with …`) under a `success_check` with no `result_matches`,
-or a `result_matches` written without `exit_zero` (which drops the exit-code
-guard a node has for free only while it declares no check at all) —
+or a `result_matches` or `result_min_bytes` written without `exit_zero`
+(which drops the exit-code guard a node has for free only while it declares
+no check at all) —
 plus, for a node that declares neither `allowed_tools` nor a
 `success_check.verify`, that nothing it does can observe a tool denial: a tool
 your Claude Code settings do not pre-authorise is refused, the node says so in
@@ -224,7 +261,7 @@ checked and its row says so. The four qualifiers are a closed set:
 | qualifier | what the engine actually did |
 |---|---|
 | `verified` | ran a `success_check.verify` command and judged its exit code (and `output_matches`, when declared) |
-| `self-reported` | matched a `result_matches` pattern against what the node *said* — no state outside the model's narration was observed |
+| `self-reported` | matched a `result_matches` pattern, or measured a `result_min_bytes` floor, against what the node *said* — no state outside the model's narration was observed |
 | `exit-only` | the subprocess exited 0, and no predicate beyond that was declared |
 | `approved` | a human approved a `type: gate` node — no subprocess, no predicate |
 
@@ -254,7 +291,10 @@ oh-my-graph auto "fix the failing spec" --verify-cmd './gradlew build'
 ```
 
 The engine runs that at every sink node, one at a time, after the node's own
-subprocess — and a sink that fails it fails the run. Your nodes are granted
+subprocess — and a sink that fails it fails the run. It runs even when the
+sink's reply missed its `result_matches`, so `state.json` (and the goal
+assessor) still learns whether the tree builds; the sink fails on the reply
+either way, and a passing build never turns it into a PASS. Your nodes are granted
 nothing by it: the command is yours, the engine runs it on its own verify seam,
 and it judges the exit code itself. `--verify-timeout` bounds one execution (10
 minutes by default, which is also the ceiling — not the 2-minute default a
@@ -343,9 +383,13 @@ What `auto` can exit with:
 | `2` | paused — at a gate or on a session limit — and resumable with `resume` |
 | `3` | refused: a build system was detected and no build evidence was given (ADR 0030) |
 | `5` | refused: baseline red — `--verify-cmd` already failed, could not run, or timed out on the starting tree |
+| `6` | `--forbid-remote-changes` was set and the final cycle's run added a new remote; a node's own push to a new branch or pull request is never attributed to the run in `auto`, so it is reported, not failed ([#438](https://github.com/jitokim/oh-my-graph/issues/438)) |
 
-Exits 3 and 5 make no model call and leave no run directory. Exit `4` is not
-`auto`'s: only `runs list --exit-in-flight` returns it.
+Exits 3 and 5 make no model call and leave no run directory. Exit 6 has a run
+directory, and the run reads `FAIL`. `run` and `resume` exit 6 the same way,
+and also on a new branch or pull request at a commit the run made
+([LIMITATIONS](LIMITATIONS.md#known-limitations)).
+Exit `4` is not `auto`'s: only `runs list --exit-in-flight` returns it.
 
 ## Zero-config: auto mode (the headline)
 
@@ -793,36 +837,62 @@ oh-my-graph run graphs/self-dev.yaml \
 
 The shipping side of that loop is a graph too: `graphs/merge-shepherd.yaml`
 takes a PR number, verifies its head locally in a throwaway worktree, marks
-it ready, waits for CI and CodeRabbit, triages the review comments, waits out
-the checks its own fix restarted, pauses at a human approval gate, and merges
-— the operator's by-hand PR-shepherding loop, pinned in YAML. That second wait
+it ready, waits for CI, rechecks the head, pauses at a human approval gate,
+resolves the review threads and merges — the operator's by-hand
+PR-shepherding loop, pinned in YAML. The graph merges a PR on its current
+head SHA when four things hold: a PR comment carries an approval line
+(`Reviewed-by:`, then a 7-40 character hex prefix of the head SHA followed by
+one space and the word `approved` — the format is in
+[CONTRIBUTING](../CONTRIBUTING.md)); every check-rollup entry other than
+CodeRabbit's concluded SUCCESS, SKIPPED or NEUTRAL; no reviewer other than
+`coderabbitai` holds an open request for changes; and every review thread is
+resolved. These four are what the graph checks. GitHub branch protection can
+still require an approving review: when `recheck` reports `mergeable:
+BLOCKED` with `review_decision: REVIEW_REQUIRED`, `merge` refuses `--admin`
+and answers `WITHHELD`. `merge` resolves, after the gate, only the
+unresolved threads whose first comment's author is `coderabbitai`, naming
+each (path, url) in its report. The engine never resolves a human's
+conversation: the owner comments through the same GitHub account, so an
+unresolved thread anyone else started makes `recheck` answer `UNSETTLED` and
+`merge` answer `WITHHELD` without resolving anything, each listing it
+(author, url). A latch comes first, though: if one applies, for example no
+approval line names the head, `recheck` answers `LATCHED` instead. If
+listing or resolving a thread fails, `merge` answers `WITHHELD` and does not
+merge. The approval line's author is not checked, because every agent posts
+through one GitHub account. CodeRabbit is advisory: it never decides the
+verdict, the graph never waits on it alone, never asks it for a review and
+ignores its check-rollup entries, and its `CHANGES_REQUESTED` latches
+nothing. A CI watch is issued only while another `checks` entry is
+unfinished, but `gh pr checks --watch` blocks until every rollup entry has
+finished, CodeRabbit's included. So a watch can run on until CodeRabbit's
+entry finishes, capped by the 5-minute timeout per watch. No node pushes a
+commit (#463).
+Bot-authored PRs (Dependabot) are out of scope: a bot PR carries no changelog
+fragment, so the `changelog` CI job is red and `ready-and-wait` answers
+`LATCHED`. A bot PR lands by hand instead, after an independent review
+approval and once `gh pr checks <pr>` is all green, with
+`gh pr merge <pr> --squash --delete-branch` (#459). The second wait
 (`recheck`) is why the gate is a decision rather than a chore: it judges the
-FINAL SHA and says which one, reading every reviewer's own review rather than
-one bot's — a human's `CHANGES_REQUESTED` counts, and does not clear on a push
-— so nobody is asked to re-derive CI or review status by hand. The throwaway
-worktrees `verify` and `triage` test in are never built from git's shared
-`FETCH_HEAD`, which a concurrent fetch can repoint: each node fetches the PR
-head into the named ref `refs/omg-shepherd/pr-<N>/<sha>` and adds the worktree
-detached at that SHA, so shepherds on different PRs can run in one repo. Two
-runs on the same PR at once are not supported: the worktree directory is per
-PR, so step 0 of one removes the other's worktree and the engine check's EXIT
-trap deletes the ref they share. An engine-run
-`success_check.verify` on each then fails unless the worktree's HEAD is the
-PR's `headRefOid`, and removes the worktree and that run's ref whatever the
-check's result. That check runs only after a passing verdict, so on `FAIL` or
-`BLOCKED` the node removes its own worktree and ref before it answers. A ref a
-killed run left behind is listed by
+FINAL SHA and says which one, finds the approval line for that SHA, and reads
+every reviewer's own review — a human's `CHANGES_REQUESTED` counts, and does
+not clear on a push — so nobody is asked to re-derive CI or review status by
+hand. The throwaway worktree `verify` tests in is never built from git's
+shared `FETCH_HEAD`, which a concurrent fetch can repoint: the node fetches
+the PR head into the named ref `refs/omg-shepherd/pr-<N>/<sha>` and adds the
+worktree detached at that SHA, so shepherds on different PRs can run in one
+repo. Two runs on the same PR at once are not supported: the worktree
+directory is per PR, so step 0 of one removes the other's worktree and the
+engine check's EXIT trap deletes the ref they share. An engine-run
+`success_check.verify` then fails unless the worktree's HEAD is the PR's
+`headRefOid`, and removes the worktree and that run's ref whatever the
+check's result. That check runs only after a passing verdict, so on `FAIL`
+the node removes its own worktree and ref before it answers. A ref a killed
+run left behind is listed by
 `git for-each-ref refs/omg-shepherd` and removed with `git update-ref -d <ref>`
 (#360). Neither wait polls a condition a clock cannot clear: a review
 that requested changes, a run awaiting approval, a conflicting branch and a
-rate-limited bot are reported as `LATCHED <what>; unblock: <act>`, which fails
-the node at once instead of spending the timeout (ADR 0021). The one
-exception is a CodeRabbit `CHANGES_REQUESTED` that `triage` already answered by
-replying, without a push. Triage reports it as
-`coderabbit-answered-through: <T>`, and `recheck` waits for the bot to
-re-review instead of latching. A newer `APPROVED` is green, and a newer
-`CHANGES_REQUESTED` is `LATCHED`. If neither arrives in time, the answer is
-`UNSETTLED` (#382).
+head with no approval line are reported as `LATCHED <what>; unblock: <act>`,
+which fails the node at once instead of spending the timeout (ADR 0021).
 Its merge verdict is deliberately two-valued, `MERGED <sha>` or
 `WITHHELD <reason>`, because declining to merge past an unfinished review is
 the graph working. But the node does not take its own word for which: it
@@ -1305,11 +1375,37 @@ Spec: [DESIGN.md § Execution engine](../DESIGN.md#execution-engine).
 
 ## Evidence and retry (`success_check` / `retry`)
 
-`success_check` is evidence-grounded gating: `exit_zero`, `result_matches` (a
-regex over what the node *said*) and `verify` (a command the **engine** runs and
-judges). Which of those a node declares is what decides the qualifier its `PASS`
-row earns — see [Reading the
+`success_check` is evidence-grounded gating: `exit_zero`, `result_min_bytes` (a
+floor on how many bytes the node *said*), `result_matches` (a regex over what
+the node *said*) and `verify` (a command the **engine** runs and judges), judged
+in that order. Which of those a node declares is what decides the qualifier its
+`PASS` row earns — see [Reading the
 ledger](#reading-the-ledger--what-a-pass-says).
+
+**A floor on the reply's length (`result_min_bytes`).** A node's artifact is
+only its final assistant message. A node that wrote its report earlier in the
+session and closed with "the report is above." hands its dependents that one
+sentence, and a `result_matches` can still pass on it. `result_min_bytes` fails
+the node when that final reply, the same string `result_matches` reads, is
+shorter than the given number of bytes:
+
+```yaml
+  - id: report
+    prompt: |
+      Write the full report. Your final reply is the whole artifact the next
+      node receives, so put the entire report in it, not a pointer to it.
+    success_check: { exit_zero: true, result_min_bytes: 200 }
+    retry: { max: 1, on: [result_mismatch] }
+```
+
+It is a non-negative integer counted in bytes, not characters. `0` or unset
+means no minimum, and a negative value is refused at load. A miss reads
+`failed success_check result_min_bytes: result is 51 bytes, below the minimum
+of 200` and never quotes the reply. It carries the same retry cause as a
+`result_matches` miss, `result_mismatch`, so `retry.on`, the retry's quote of the
+previous reply and a `feedback:` loop treat it exactly like one. Like
+`result_matches` it measures what the node said, so a PASS it decides is
+`self-reported`.
 
 **A node that fails keeps its own account of why.** The engine's summary of a
 failure is one capped line — and for the commonest failure of all, a
@@ -1381,8 +1477,9 @@ on the first pass) — at most `max` times, every round priced in the ledger.
 The token goes in the **re-run** node's prompt, not the declarer's: `lint`
 skips the declarer when it looks for the quote, because the node that has to
 read the findings is the one being re-run. `exit_zero: true` is spelled out for
-the same reason it is everywhere else — a `result_matches` written alone drops
-the exit-code guard the node had for free.
+the same reason it is everywhere else — a `result_matches` (or a
+`result_min_bytes`) written alone drops the exit-code guard the node had for
+free.
 
 Demo: `graphs/review-loop.yaml`. Spec:
 [DESIGN.md § Execution engine](../DESIGN.md#execution-engine) ·

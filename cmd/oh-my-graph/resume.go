@@ -200,6 +200,9 @@ func resumeGateLeg(flags *resumeFlags, snap runstate.Snapshot, nodeRunner runner
 		if snap.LimitPause != nil {
 			return fmt.Errorf("run %q is paused on a %s, not at a gate (resume it with --retry-failed)", flags.runID, limitPauseSummary(snap.LimitPause))
 		}
+		if snap.Gate.Decisions[flags.approveGate] == runstate.GateApprove {
+			return alreadyApprovedRefusal(flags.runID, flags.approveGate, snap)
+		}
 		return fmt.Errorf("run %q is not paused (nothing to resume; a failed run is retried with --retry-failed)", flags.runID)
 	}
 	// Read once — the copy the pause stored, which the web live view also
@@ -235,7 +238,12 @@ func resumeGateLeg(flags *resumeFlags, snap runstate.Snapshot, nodeRunner runner
 // it. Only when there is genuinely nothing to launch (all passed, or a
 // rejected gate's standing decision blocks the rest) is there no leg at all:
 // the run directory is left untouched (no new run_started bracket, no spawn)
-// and the command exits 0. A gate-paused run is redirected to its own resume
+// and the command exits 0 — except for an unguarded run whose last leg closed
+// failed after every node passed, which gets a leg that launches nothing so it
+// stops reading FAIL (interruptedAfterEveryNodePassed). When every node passed
+// but the run's status cannot be read, the command fails instead of reporting
+// nothing to retry, since it cannot tell whether the run reads FAIL; no node is
+// started. A gate-paused run is redirected to its own resume
 // mode rather than run — the pending gate needs a human decision, which a
 // retry leg must never sneak past.
 func resumeRetryLeg(flags *resumeFlags, snap runstate.Snapshot, nodeRunner runner.NodeRunner, web browser.Opener) error {
@@ -256,13 +264,113 @@ func resumeRetryLeg(flags *resumeFlags, snap runstate.Snapshot, nodeRunner runne
 				describedGate(snap.Gate.PausedAt, description), snap.Gate.PausedAt, snap.Gate.PausedAt)
 			return nil
 		}
-		if !hasUnfinishedWork(g, retained) {
-			fmt.Fprintf(os.Stdout, "run %q has no failed nodes to retry.\n", flags.runID)
-			return nil
+		if hasUnfinishedWork(g, retained) {
+			banner = fmt.Sprintf("Resuming run %q (running unfinished nodes)", flags.runID)
+		} else {
+			closeFailedLeg, err := interruptedAfterEveryNodePassed(flags.runID, g, snap)
+			if err != nil {
+				return err
+			}
+			if !closeFailedLeg {
+				fmt.Fprintf(os.Stdout, "run %q has no failed nodes to retry.\n", flags.runID)
+				return nil
+			}
+			banner = fmt.Sprintf("Resuming run %q (every node passed; closing the leg an interrupt ended failed)", flags.runID)
 		}
-		banner = fmt.Sprintf("Resuming run %q (running unfinished nodes)", flags.runID)
 	}
 	return continueRun(flags, snap, retained, snap.Gate.Decisions, cleared, decidedGate{}, banner, nodeRunner, web)
+}
+
+// interruptedAfterEveryNodePassed reports whether an unguarded run holds every
+// node PASS and still reads FAIL: its last leg closed failed after the last
+// node passed, which an interrupt during the after remote snapshot does (exit
+// 1, #434). Such a run has nothing to launch, yet a no-op would exit 0 on a run
+// that reads FAIL, so the retry leg runs anyway: it launches no node, and its
+// run_finished passed is what makes the run read PASS, as the exit says. A
+// guarded run is left as it was, since its failed close may be a forbidden
+// remote change (exit 6, ADR 0046 §5.1) that an empty leg must not paper over.
+// The status is read only for an unguarded run whose every node passed; if it
+// cannot be read, that is an error, not a no-op: the retry cannot know whether
+// the run reads FAIL, so it must not claim there is nothing to retry.
+func interruptedAfterEveryNodePassed(runID string, g *graph.Graph, snap runstate.Snapshot) (bool, error) {
+	if snap.ForbidRemoteChanges || len(snap.CompletedNodes()) != len(g.Nodes) {
+		return false, nil
+	}
+	status, err := runstatus.Of(runDirFor(runID))
+	if err != nil {
+		return false, fmt.Errorf("resume run %q: cannot read the run's status: %w", runID, err)
+	}
+	return status == runstatus.Fail, nil
+}
+
+// alreadyApprovedRefusal is the refusal of a `resume --approve` naming a gate
+// whose approval is already saved while the run is not paused: a leg that saved
+// it and was then interrupted, or failed, past the gate (#433). Approving again
+// cannot continue the run, so it names the command that does when a
+// --retry-failed would, and says only that there is nothing to resume when not.
+// A status that cannot be read is said as such, not as nothing to resume: the
+// refusal cannot know whether the run reads FAIL, so it must not claim there is
+// nothing a --retry-failed would continue.
+func alreadyApprovedRefusal(runID, gateID string, snap runstate.Snapshot) error {
+	g, err := graph.Parse(snap.Graph)
+	if err != nil {
+		return reconstructGraphError(runID, err)
+	}
+	status, err := runstatus.Of(runDirFor(runID))
+	if err != nil {
+		return fmt.Errorf("run %q is not paused: gate %q was already approved, but the run's status could not be read: %w", runID, gateID, err)
+	}
+	if retryContinues(g, snap, status == runstatus.Fail) {
+		return fmt.Errorf("run %q is not paused: gate %q was already approved, so continue it with `oh-my-graph resume %s --retry-failed`", runID, gateID, runID)
+	}
+	return fmt.Errorf("run %q is not paused: gate %q was already approved (nothing to resume)", runID, gateID)
+}
+
+// approvedGatesToRetry names, sorted, the gates whose approval a run that reads
+// FAIL has saved, when a --retry-failed would continue it — nil otherwise. It
+// is what `runs list` and `show` point at --retry-failed with, so a run that
+// failed or was interrupted past an approved gate is never sent back to an
+// --approve the gate no longer needs (#433). Display only: it decides no
+// status.
+func approvedGatesToRetry(g *graph.Graph, snap runstate.Snapshot) []string {
+	if snap.Gate.PausedAt != "" || !retryContinues(g, snap, true) {
+		return nil
+	}
+	var gates []string
+	for id, d := range snap.Gate.Decisions {
+		if d == runstate.GateApprove {
+			gates = append(gates, id)
+		}
+	}
+	sort.Strings(gates)
+	return gates
+}
+
+// approvedRetryHint is the sentence `runs list` and `show` print beside a FAIL
+// run with approvedGatesToRetry's gates.
+func approvedRetryHint(runID string, gates []string) string {
+	quoted := make([]string, len(gates))
+	for i, id := range gates {
+		quoted[i] = fmt.Sprintf("%q", id)
+	}
+	named := "gate " + quoted[0] + " was"
+	if len(gates) > 1 {
+		named = "gates " + strings.Join(quoted, ", ") + " were"
+	}
+	return fmt.Sprintf("run %s is FAIL and not paused: %s already approved, so continue it with `oh-my-graph resume %s --retry-failed` (not --approve).",
+		runID, named, runID)
+}
+
+// retryContinues reports whether a --retry-failed of this run would open a leg
+// rather than answer that there is nothing to retry: it clears a failed node,
+// has an unfinished one to launch, or — readsFail, unguarded, every node passed
+// — closes the leg an interrupt ended failed (interruptedAfterEveryNodePassed).
+func retryContinues(g *graph.Graph, snap runstate.Snapshot, readsFail bool) bool {
+	retained, cleared := partitionForRetry(g, snap)
+	if len(cleared) > 0 || hasUnfinishedWork(g, retained) {
+		return true
+	}
+	return readsFail && !snap.ForbidRemoteChanges && len(snap.CompletedNodes()) == len(g.Nodes)
 }
 
 // hasUnfinishedWork reports whether a retry leg carrying exactly the retained
@@ -657,6 +765,10 @@ func continueRun(flags *resumeFlags, snap runstate.Snapshot, records map[string]
 		Graph:               snap.Graph,
 		Inputs:              snap.Inputs,
 		ContinueOnFail:      snap.ContinueOnFail,
+		// The launch's --forbid-remote-changes, from the snapshot only:
+		// resume registers no flag for it, so a guarded run stays guarded on
+		// every leg (ADR 0046 §4), and the stamp stays SchemaWithRemoteGuard.
+		ForbidRemoteChanges: snap.ForbidRemoteChanges,
 		// The launch-time pre-approval list (runstate.Snapshot.AutoApprove)
 		// rides along for the record's sake and for the next leg's controller,
 		// which seeds itself from it exactly as this leg's does below.
@@ -700,13 +812,26 @@ func continueRun(flags *resumeFlags, snap runstate.Snapshot, records map[string]
 		// rather than taking new ones, and dropping them here would let the
 		// first settling node erase what the next resume must check.
 		VerifyPins: snap.VerifyPins,
-		Nodes:      records,
-		// PausedAt starts empty: the run is actively continuing, not paused,
-		// until (if at all) this leg pauses again at a later gate.
-		Gate: runstate.GateState{Decisions: decisions},
-		// LimitPause is deliberately NOT carried, for the same reason: the
-		// first write of this leg clears an earlier leg's limit pause, and a
-		// limit this leg hits records its own (ADR 0031 §8.1).
+		// And the remote change record (ADR 0046 §3.1) with the base commit
+		// its attribution excludes: this leg appends its own leg to the
+		// earlier ones, and checks against the base the first leg read —
+		// never a new one, so an old run with none attributes nothing.
+		RunBaseSHA:    snap.RunBaseSHA,
+		RemoteChanges: snap.RemoteChanges,
+		// And the working tree the last leg ended with (#455), until this
+		// leg's own end replaces it.
+		WorkingTree: snap.WorkingTree,
+		// The node records, and the pause, as loaded, until the before remote
+		// snapshot has completed uninterrupted: only then does RecordLegGate
+		// write this leg's carried records — a retry's retained subset, its
+		// failed records and their cost dropped — and its decisions with
+		// PausedAt empty and no limit pause — the run actively continuing
+		// until (if at all) this leg pauses again, a limit it hits recording
+		// its own (ADR 0031 §8.1). A Ctrl-C during that snapshot so leaves the
+		// run where it was, resumable by the same command (#410).
+		Nodes:      snap.Nodes,
+		Gate:       snap.Gate,
+		LimitPause: snap.LimitPause,
 	})
 
 	// Reopened in append mode, so the resumed leg continues the same
@@ -747,6 +872,8 @@ func continueRun(flags *resumeFlags, snap runstate.Snapshot, records map[string]
 	// (#363): a pinned file changed while the run was stopped faults here
 	// exactly as one changed mid-run would. No pins, no wrapper.
 	verifier := resumedVerifyPins(verifyCmd.Command, snap.VerifyPins).guard(verify.NewShellVerifier())
+	// run_finished is held until the leg's after remote snapshot ends (finish).
+	hold := &finishHold{sink: feed}
 	scheduler := schedule.NewScheduler(nodeRunner, schedule.Options{
 		Concurrency:    flags.concurrency,
 		ContinueOnFail: snap.ContinueOnFail,
@@ -770,11 +897,14 @@ func continueRun(flags *resumeFlags, snap runstate.Snapshot, records map[string]
 		// half-written output, and neither result then describes the tree the
 		// user has. Nil unless this invocation supplied a command.
 		SerializedVerifyNodes: serializedVerify,
+		// And they still run, as evidence only, on a result_matches miss, as a
+		// fresh leg's do (#468). Nil unless this invocation supplied a command.
+		VerifyOnResultMismatchNodes: serializedVerify,
 		// The decided gate's record carries the description its decider was
 		// shown (#346); every other record is written exactly as before. A
 		// leg that pauses again stores the new gate's shown description (#348).
 		Recorder:  decided.recorderFor(describePauses(recorder, g, h)),
-		EventSink: feed,
+		EventSink: hold,
 		Engine:    engine,
 		// CompletedNodes seeds the resumed leg's ready set from
 		// graph.ReadyGiven(completed) instead of graph.Roots(), so a node the
@@ -809,11 +939,52 @@ func continueRun(flags *resumeFlags, snap runstate.Snapshot, records map[string]
 		defer startLiveView(ctx, web, runID)()
 	}
 
-	runErr := scheduler.Run(ctx, g, h, led)
+	// A resumed leg takes its own before snapshot (ADR 0046 §3.1): what
+	// changed while the run was stopped is recorded between the legs and
+	// never attributed.
+	// A resumed auto leg names its branches and pull requests not guarded,
+	// as its first leg did (snap.ToolPolicies is the auto discriminator).
+	remote := beginRemoteLeg(ctx, runID, recorder, snap.RunBaseSHA, snap.RemoteChanges, snap.ForbidRemoteChanges).withoutRunBranches(len(snap.ToolPolicies) > 0)
+	// An interrupt during the before snapshot ends the leg before any node
+	// starts, its record printed, as in executeGraph, and before this leg's
+	// gate decisions and carried records are written, so the run is still
+	// paused, or still holds its failed records, as it was. A run still
+	// paused at a gate ends as that pause (exit 2, #433), so the exit agrees
+	// with the PAUSED the run reads; any other run ends interrupted (exit 1).
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		remote.end(ctx)
+		if snap.Gate.PausedAt == "" {
+			remote.print(os.Stdout)
+			return ctxErr
+		}
+		return stillPausedAfterInterrupt(flags, snap, decided, remote, ctxErr)
+	}
+	// A guarded leg names the parts it starts without (ADR 0046 §5.2).
+	remote.printLaunchNotice(os.Stdout)
+	// A failed write of this leg's decisions ends the leg the same way, before
+	// any node starts, but as a failure — a plain wrapped error that
+	// mainExitCode maps to exit 1 and prints as its `oh-my-graph: ` stderr
+	// line, like the other state.json writes a leg cannot run without:
+	// executeGraph's WriteInitial (`prepare run snapshot: %w`) and the
+	// scheduler's RecordPause (`persist pause snapshot for gate %q: %w`),
+	// which this leg's own pause would reach. Its after snapshot is taken,
+	// not recorded interrupted, and no run_finished is written: the scheduler
+	// writes this leg's run_started, so nothing opened a leg on the stream.
+	// The recorder kept the pause and the node records as loaded, so the run
+	// is still stopped where it was and the same command can be retried.
+	if err := recorder.RecordLegGate(decisions, records); err != nil {
+		remote.end(ctx)
+		remote.print(os.Stdout)
+		return legGateWriteError(snap.Gate.PausedAt, err)
+	}
+	// The after snapshot ends the leg, not the scheduler: an interrupt during
+	// it ends the leg interrupted (finish), so its run_finished waits for it.
+	runErr := remote.finish(ctx, hold, scheduler.Run(ctx, g, h, led))
 	reportWorktreeCleanup(os.Stderr, worktrees.Cleanup(context.Background()))
 
 	fmt.Fprintln(os.Stdout)
 	led.Print(os.Stdout)
+	remote.print(os.Stdout)
 	// The next leg needs the pair re-supplied exactly as this one did: the
 	// snapshot this leg rewrites carries snap.Graph forward verbatim — the
 	// verification stays on disk and stays untrusted — so the hint repeats the
@@ -825,6 +996,47 @@ func continueRun(flags *resumeFlags, snap runstate.Snapshot, records map[string]
 	printDescribedPauseHint(os.Stdout, runID, runErr, verifyCmd, description, recordedLimitPause(runID, runErr))
 
 	return runErr
+}
+
+// stillPausedAfterInterrupt ends a resumed leg interrupted during its before
+// remote snapshot while the run is still paused at a gate: nothing this leg
+// decided was saved, so it says so first, prints its remote record, and then
+// the hint a gate pause prints. The error carries a *schedule.PausedError, so
+// exitCodeForError maps it to 2 as it does a gate pause, and wraps ctxErr so
+// the interrupt is still the cause. decided is the gate a gate resume decided
+// (its description already read); a retry leg reads the stored one.
+func stillPausedAfterInterrupt(flags *resumeFlags, snap runstate.Snapshot, decided decidedGate, remote *remoteLeg, ctxErr error) error {
+	gateID := snap.Gate.PausedAt
+	description := decided.description
+	if decided.id != gateID {
+		var err error
+		if description, err = decidedGateDescription(flags.runID, snap); err != nil {
+			remote.print(os.Stdout)
+			return fmt.Errorf("resume run %q: %w", flags.runID, err)
+		}
+	}
+	unsaved := "retry"
+	switch {
+	case flags.approveGate != "":
+		unsaved = "approval"
+	case flags.rejectGate != "":
+		unsaved = "rejection"
+	}
+	fmt.Fprintf(os.Stdout, "interrupted before the %s was saved; still paused at gate %s\n", unsaved, describedGate(gateID, description))
+	remote.print(os.Stdout)
+	paused := &schedule.PausedError{GateID: gateID}
+	printDescribedPauseHint(os.Stdout, flags.runID, paused, flags.verifyCommand(), description, nil)
+	return fmt.Errorf("%w: %w", paused, ctxErr)
+}
+
+// legGateWriteError is the error a resumed leg ends with when its gate
+// decisions could not be written to state.json: no node ran, and the run is
+// still stopped as it was, so the same resume command can be retried.
+func legGateWriteError(pausedAt string, err error) error {
+	if pausedAt == "" {
+		return fmt.Errorf("record this leg's gate decisions in state.json: %w; no node ran and the run is unchanged, so the same resume command can be retried", err)
+	}
+	return fmt.Errorf("record this leg's gate decisions in state.json: %w; no node ran and the run is still paused at gate %q, so the same resume command can be retried", err, pausedAt)
 }
 
 // resumeDecision turns the flags this invocation was given, plus the gate the

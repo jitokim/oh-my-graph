@@ -39,7 +39,7 @@ the repository root and under `docs/` and `plugin/` for the absolutes ADR 0032
 falsified — run it instead of hand-writing a cross-check grep when a change
 makes a documented claim conditional.
 
-One file outside the four exec-seam packages is a **sanctioned exception to
+One file outside the five exec-seam packages is a **sanctioned exception to
 "spawns nothing"**, and it is still an exception to nothing above:
 `cmd/oh-my-graph/skillargv_test.go` drives the real `CLIRunner` against a
 temporary `#!/bin/sh` stub it writes itself, so it
@@ -124,18 +124,45 @@ maintainer in a hurry.
 - Every finding is applied or answered with a reason. Mechanical fixes may be
   applied by hand within the one-to-two-line threshold; anything more goes
   through `graphs/apply-flags.yaml`.
-- CodeRabbit reviews when it can, and its findings are triaged the same way. It
-  is **not** a gate: it skips drafts, skips PRs above its file limit, and
-  rate-limits — so treating it as the gate is how a repo ends up unable to merge
-  at all.
+- The independent review that approves a PR says so in **an approval line**,
+  posted as a PR comment, naming the commit it approved:
+
+  ```text
+  Reviewed-by: reviewer (Codex) — 4f7785b approved.
+  ```
+
+  The line starts with `Reviewed-by:` and carries 7 to 40 hex characters of
+  the head SHA followed by one space and the word `approved`; more text may
+  follow. `4f7785b not approved`, `4f7785b unapproved` and a SHA written after
+  the word are not approvals. It approves that commit and
+  no other: a push makes it stale, and the reviewer posts a new line for the
+  new head. `graphs/merge-shepherd.yaml` merges only on a line naming the
+  current head. It does not check who wrote the comment — every agent posts
+  through the same GitHub account, so the author field cannot tell the
+  reviewer from the implementer. The line is the reviewer's word that it looked
+  at that SHA.
+- `graphs/merge-shepherd.yaml` never resolves a person's conversation. The
+  maintainer comments through the same GitHub account the agents use, so any
+  review thread whose first comment is not `coderabbitai`'s may be a person's
+  word. Its `merge` resolves only `coderabbitai`'s unresolved threads, names
+  each (path, url), and then merges; an unresolved thread anyone else started
+  makes `recheck` answer `UNSETTLED` and `merge` answer `WITHHELD`, each
+  listing it (author, url), and nothing is resolved or merged until a person
+  resolves it.
+- CodeRabbit is **advisory** — not a merge condition. Its findings are read
+  and applied or answered like any others, but nothing waits for its review,
+  its status check is not judged, and its request for changes blocks nothing.
+  It skips drafts, skips PRs above its file limit, and rate-limits, so treating
+  it as a gate is how a repo ends up unable to merge at all.
 - An outside contribution is reviewed and approved by the maintainer, as
   [#170](https://github.com/jitokim/oh-my-graph/pull/170) was. That is the
   practice; it is simply no longer a rule that can deadlock the repository when
   the only available reviewer is the author.
 
 Graph lanes open PRs as **drafts**, except `graphs/dev-review-pr.yaml`, whose
-`publish:` binding opens a ready one — CodeRabbit skips drafts, so marking the
-PR ready is what invites it.
+`publish:` binding opens a ready one. `graphs/merge-shepherd.yaml` marks a
+draft ready itself before it waits for CI. CodeRabbit skips drafts, so that is
+also when it may review — advisory, as above.
 
 ### Attribution
 
@@ -171,15 +198,16 @@ snapshot's word for it; count today's number yourself.
 
 ## The exec seams — the one rule that matters most
 
-**Exactly four objects in this codebase may spawn a process**, each behind
+**Exactly five objects in this codebase may spawn a process**, each behind
 its own injected interface:
 
 | object | runs | interface |
 |---|---|---|
 | `internal/runner.CLIRunner` | a node's model CLI subprocess (`claude -p` or `codex exec`) | `runner.NodeRunner` |
 | `internal/verify.ShellVerifier` | a node's `success_check.verify` command | `verify.Verifier` |
-| `internal/worktree.GitManager` | the `git worktree` commands behind a node's `worktree:` | `worktree.Provider` |
+| `internal/worktree.GitManager` | the `git` commands the engine issues against the invocation repository: the `git worktree` commands behind a node's `worktree:`, and the remote snapshot's reads (ADR 0005 scope amendment, [#410](https://github.com/jitokim/oh-my-graph/issues/410)) | `worktree.Provider`, `worktree.RemoteObserver` |
 | `internal/browser.ExecOpener` | the `open`/`xdg-open` launch of the `serve` URL | `browser.Opener` |
+| `internal/remote.GHRunner` | the one fixed, read-only `gh pr list --state open --limit 1000 --json number,headRefName,headRefOid,url` of the remote snapshot's open-PR part, in the invocation repository ([ADR 0046](docs/adr/0046-the-engine-records-remote-changes-and-fails-only-when-the-operator-forbids-them.md), [#410](https://github.com/jitokim/oh-my-graph/issues/410)) | `remote.PRLister` |
 
 ```go
 type NodeRunner interface {
@@ -197,27 +225,34 @@ type Provider interface {
 type Opener interface {
 	Open(ctx context.Context, url string) error
 }
+
+type PRLister interface {
+	ListOpenPRs(ctx context.Context) PRList
+}
 ```
 
 Every other package — the scheduler, the CLI, handoff, ledger, coordinator —
 depends only on those interfaces. That is what keeps the entire engine testable
-via `FakeRunner`, `FakeVerifier`, `worktree.FakeManager` and
-`browser.FakeOpener` with zero real spawns, and it keeps the
+via `FakeRunner`, `FakeVerifier`, `worktree.FakeManager` (with
+`worktree.FakeRemoteObserver` for the remote snapshot), `browser.FakeOpener`
+and `remote.FakePRLister` with zero real spawns, and it keeps the
 subscription-auth env scrub (`internal/childenv`) to exactly one call site
 per spawner.
 
-If your change needs to run a subprocess, it belongs behind one of the four
+If your change needs to run a subprocess, it belongs behind one of the five
 existing seams. A PR that spawns a process (via `os/exec` or any other way of
 shelling out) outside `runner.CLIRunner`, `verify.ShellVerifier`,
-`worktree.GitManager` and `browser.ExecOpener` should be treated as a design
-regression, not a normal review comment — a **fifth** spawner needs an ADR
-first, the way the second, third and fourth got
+`worktree.GitManager`, `browser.ExecOpener` and `remote.GHRunner` should be
+treated as a design regression, not a normal review comment — a **sixth**
+spawner needs an ADR first, the way the second, third, fourth and fifth got
 [ADR 0002](docs/adr/0002-verification-is-a-second-exec-seam.md),
-[ADR 0005](docs/adr/0005-worktree-provisioning-is-a-third-exec-seam.md) and
-[ADR 0006](docs/adr/0006-browser-open-is-a-fourth-exec-seam.md). (The invariant
-is about *objects that spawn*, not `os/exec` imports per se: the runner and
-verify seam packages also carry build-tagged process-group helpers that import
-`os/exec` solely to kill a cancelled child's tree — they never start one.)
+[ADR 0005](docs/adr/0005-worktree-provisioning-is-a-third-exec-seam.md),
+[ADR 0006](docs/adr/0006-browser-open-is-a-fourth-exec-seam.md) and
+[ADR 0046](docs/adr/0046-the-engine-records-remote-changes-and-fails-only-when-the-operator-forbids-them.md).
+(The invariant is about *objects that spawn*, not `os/exec` imports per se:
+the runner and verify seam packages also carry build-tagged process-group
+helpers that import `os/exec` solely to kill a cancelled child's tree — they
+never start one.)
 
 ## Invariants a contribution must preserve
 
@@ -227,7 +262,8 @@ without an explicit, discussed design change should not be merged:
 
 - **Subscription-auth env scrub.** Every child process oh-my-graph spawns —
   a model node, a `success_check.verify` command, the git commands behind a
-  node's `worktree:`, AND the `open`/`xdg-open` launch of the `serve` URL —
+  node's `worktree:`, the `open`/`xdg-open` launch of the `serve` URL, AND the
+  `gh pr list` of the remote snapshot —
   has `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY` and
   `CODEX_API_KEY` deleted from its
   environment by the shared `internal/childenv.Scrub`. There is one list and
@@ -246,12 +282,12 @@ without an explicit, discussed design change should not be merged:
   measurement.
   `verify: { command: "claude -p ..." }` is a legal thing to write, a repo's
   own git hooks may invoke claude too, and the URL handler `open` dispatches
-  to is arbitrary user-configured code — so every one of the four spawners
+  to is arbitrary user-configured code — so every one of the five spawners
   must apply it. It is asserted in `internal/childenv/childenv_test.go` (the
   policy) and at each call site (`internal/runner/claude_test.go`,
   `internal/verify/shell_test.go`, `internal/worktree/git_test.go`,
-  `internal/browser/exec_test.go`) — if you touch env construction, make sure
-  those tests still prove the scrub.
+  `internal/browser/exec_test.go`, `internal/remote/gh_test.go`) — if you
+  touch env construction, make sure those tests still prove the scrub.
 - **Artifact handoff is the default.** `handoff: session` is opt-in and valid
   only with exactly one session-parent, and a parent may have at most one
   `handoff: session` child (two would share one session); don't make session
