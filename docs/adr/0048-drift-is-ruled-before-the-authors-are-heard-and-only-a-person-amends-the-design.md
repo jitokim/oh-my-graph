@@ -90,7 +90,7 @@ already passed (`graphs/fragments/drift-check.yaml:90-94`).
 The lock pins the design and the requirements file by sha256, and must have an
 entry for both (`scripts/drift-baseline.sh:10-15`). A missing lock, an unpinned
 file, or a pinned file that is missing or changed fails the baseline
-(`scripts/drift-baseline.sh:143-146`, tests at
+(`scripts/drift-baseline.sh:143-172`, tests at
 `cmd/oh-my-graph/drift_baseline_script_test.go:146-150`, `:237-244`).
 
 The script never writes the lock. A person does, with `sha256sum <design>
@@ -391,7 +391,8 @@ after `adr-apply` and before `impl` (a *not yet existing* node, e.g.
 the lock, and approves. This gate always pauses. That is right here: the lock
 is a person's act (§2c), and ADR 0039 allows a gate a person writes into their
 own graph (`docs/adr/0039-a-gate-is-authored-not-attached.md:96-99`). It is a
-clean stop, exit 2 (`docs/adr/0003-gate-is-a-clean-stop-not-a-blocking-wait.md:29`).
+clean stop (`docs/adr/0003-gate-is-a-clean-stop-not-a-blocking-wait.md:29`),
+exit 2 (`DESIGN.md:2520`).
 
 The rest of the bindings follow `drift-review`: `verify_command: make local`
 (the graph's convention, `graphs/adr-driven-dev.yaml:278`) and an input
@@ -476,8 +477,8 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
   after `localrun`; `round1` depending on `nego`; `adr`'s prompt told to write
   the ADR and requirements at the input paths; the header's cost line updated.
   Fragments `drift-check` and `drift-nego` exist and need no change for this.
-- If ADR 0045 is merged: the `pause_when` key (*not yet existing*; `grep` finds
-  no `pause_when` or `PauseWhen` in `internal/` or `cmd/`), the amend-design
+- If ADR 0045 is merged: the `pause_when` key (*not yet existing*; no `pause_when` key
+  and no `PauseWhen` field or identifier exists in `internal/` or `cmd/`), the amend-design
   gate in `graphs/fragments/drift-nego.yaml`, and `rule`'s `result_matches`
   widened to admit `AMEND_DESIGN:`, all as ADR 0045 draft §2.1 writes them.
 - Documentation that changes with that PR: DESIGN.md's drift section
