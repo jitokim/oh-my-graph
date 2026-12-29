@@ -391,9 +391,10 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
 - **(v) closed by an engine check of the report's shape.** When `check`
   answers `DRIFT:` (anywhere in its **whole** reply, as for closure (ii)) and
   the JSON array is missing, cannot be parsed, or holds an item with no `id`,
-  the engine refuses the reply and escalates to a person. So (ii) and (iv)
-  only ever count ids in a report that has them; a report with no countable
-  id is either a plain `NO_DRIFT` or refused.
+  the engine refuses the reply and escalates to a person. (v) does **not**
+  cover a `DRIFT:` reply whose array is empty (`[]`): it parses and holds no
+  item without an `id`, so it is not refused, and as (iv) says, `RESOLVED: []`
+  passes against it.
 
 **With ADR 0045 merged.** A conditional gate after `rule` that pauses only on
 an amend-design ruling, as ADR 0045 draft §2.1 writes it: `rule` admits
