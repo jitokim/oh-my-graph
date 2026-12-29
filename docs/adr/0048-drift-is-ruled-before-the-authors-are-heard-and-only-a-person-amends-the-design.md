@@ -251,7 +251,7 @@ What would have to change to revisit it:
 3. For authors in earlier runs: ADR 0036 is overturned first, on its own
    falsifiers (`docs/adr/0036-cross-run-session-reuse-is-rejected.md:567-624`).
 4. Evidence that a fresh interview misstates authors often enough to matter
-   (§3.5).
+   (§3.6).
 
 ### 2b. NO_DRIFT, exactly, and the two branches
 
@@ -280,9 +280,11 @@ token, a longer word (`NO_DRIFTING`), or a bare `DRIFT` with no colon
 `drift/check`; it gets one fresh retry on `result_mismatch`
 (`graphs/fragments/drift-check.yaml:139`), and then the run halts.
 
-One gap, stated: the engine checks only the token. A `DRIFT:` whose JSON is
-missing or does not parse still passes the check, and the interview and the
-ruling see it as written. This record does not close that gap (§3.2).
+As built, the engine checks only the token: a `DRIFT:` whose JSON is missing
+or does not parse still passes the check, and the interview and the ruling see
+it as written. That path is closed by the engine check decided in §2c (v)
+(*not yet existing*): a `DRIFT:` report whose array is missing, does not parse,
+or holds an item with no id is refused, and the run escalates to a person.
 
 **Branch 1: ADR 0045 is accepted and merged.** Use its `pause_when` gate after
 `rule` (ADR 0045 draft §2.1). On a NO_DRIFT path, `rule` replies `NO_DRIFT`, the
@@ -328,9 +330,9 @@ stop comes only after `rule`, and only on a run that drifted, so it cannot
 write the first lock. The person is the same, so "one person does both"
 still holds.
 
-**Not yet absolute: four paths that pass without a person.** As built, and as
+**Not yet absolute: five paths that pass without a person.** As built, and as
 §2e and ADR 0045 would build it, a design change or a lock update can get past
-the captain in four ways:
+the captain in five ways:
 
 - **(i) The Makefile route** (§1.3). `fix` edits the design and a Makefile
   that rewrites the lock, and runs `make`. The engine-run baseline then
@@ -351,8 +353,13 @@ the captain in four ways:
   (`graphs/fragments/drift-nego.yaml:148`), and if no fix-code item is left,
   `fix` answers `PASS` (`graphs/fragments/drift-nego.yaml:172-173`); either way
   the omitted items are never ruled and reach no person.
+- **(v) A malformed DRIFT report.** `check` answers `DRIFT:` with no array, an
+  array that does not parse, or an item with no id. The token passes
+  `check`'s `result_matches` (`graphs/fragments/drift-check.yaml:135`). (ii)
+  and (iv) count ids in that report, so with no id to count, a `RESOLVED: []`
+  or `NO_DRIFT` ruling would pass both.
 
-**Maintainer decision, 2026-12-29: all four are closed.** The implementation
+**Maintainer decision, 2026-12-29: all five are closed.** The implementation
 is left to a follow-up issue. Each mechanism below is *not yet existing*:
 
 - **(i) closed by an escalation on `fix`'s diff.** The run escalates to a
@@ -370,7 +377,9 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   follow-up to define: no item field says so today
   (`graphs/fragments/drift-check.yaml:115-121`).
 - **(iii) closed by an exclusion from `--auto-approve`.** The `design-lock` and
-  amend-design gates are excluded from `--auto-approve`.
+  amend-design gates are excluded from `--auto-approve`. A run whose
+  `--auto-approve` names either gate is refused at load time, before any node
+  runs.
 - **(iv) closed by an engine check of the ruling's ids against the report.**
   Every DRIFT item id in `check`'s report must appear **exactly once** in
   `rule`'s ruling array, whatever its outcome (fix-code, amend-design,
@@ -379,6 +388,12 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   `check` did not report, the engine refuses the ruling. So `RESOLVED: []`
   against a report with items is refused, and against a report with no
   countable id the only valid array is empty, so `RESOLVED: []` passes.
+- **(v) closed by an engine check of the report's shape.** When `check`
+  answers `DRIFT:` (anywhere in its **whole** reply, as for closure (ii)) and
+  the JSON array is missing, cannot be parsed, or holds an item with no `id`,
+  the engine refuses the reply and escalates to a person. So (ii) and (iv)
+  only ever count ids in a report that has them; a report with no countable
+  id is either a plain `NO_DRIFT` or refused.
 
 **With ADR 0045 merged.** A conditional gate after `rule` that pauses only on
 an amend-design ruling, as ADR 0045 draft §2.1 writes it: `rule` admits
@@ -447,8 +462,8 @@ a retry re-runs one node against the same inputs
 `interview` retries once on a misplaced token (`drift-nego.yaml:104`), `rule`
 once on a crash (`:153`), and `fix` once on a crash or a failed suite (`:217`).
 
-"Still open" means one of three things, and each already stops the run for a
-person:
+"Still open" means one of three things. The first two already stop the run for
+a person; the third is caught by the next drift check:
 
 - an amend-design ruling (the stop in §2c);
 - `fix` still failing its engine-run baseline or suite after its one retry
@@ -571,7 +586,9 @@ sessions answer at once (§2b). No cost here was measured.
 - Edits made after `nego` (round applies, `finalize`) are not drift-checked.
   The lock still protects the design and requirements files only if a later
   verify re-runs the baseline, and none does.
-- The engine does not validate the `DRIFT:` JSON (§2b).
+- A malformed `DRIFT:` report is not an open gap. One whose JSON is missing,
+  does not parse, or holds an item with no id is a closed path: closure (v)
+  refuses it and escalates to a person (§2b, §2c).
 
 ### 3.3 Alternatives considered
 
@@ -608,7 +625,7 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
   gate in `graphs/fragments/drift-nego.yaml`, and `rule`'s `result_matches`
   widened to admit `AMEND_DESIGN:`, all as ADR 0045 draft §2.1 writes them.
   The gate lives in the fragment, not in a citer's graph (§2c).
-- The four closures the maintainer decided on 2026-12-29 (§2c), each left to
+- The five closures the maintainer decided on 2026-12-29 (§2c), each left to
   a follow-up issue:
   - (i) an escalation to a person, whatever `fix` answers, when `fix`'s diff
     touches the design, the requirements or the lock file, or changes the
@@ -628,7 +645,11 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
     here too),
     that counts DRIFT item ids over `check`'s whole reply as (ii) does and
     refuses `rule`'s ruling unless each id appears in its array exactly once
-    and the array holds no id `check` did not report.
+    and the array holds no id `check` did not report;
+  - (v) an engine check, function `checkDriftReport` in the same new file
+    `internal/coordinator/driftruling.go` (*not yet existing*), that refuses a
+    `DRIFT:` reply whose array is missing, cannot be parsed, or holds an item
+    with no `id`, and escalates to a person.
 - Documentation that changes with that PR: DESIGN.md's drift section
   (DESIGN.md:764-869), the `adr-driven-dev` header, and a changelog fragment.
 
@@ -671,6 +692,9 @@ All on loaded graphs and the fake runner; no real model.
     `D2`; `RESOLVED: []`; an array that lists `D1` twice; and an array that
     adds `D3`, an id `check` did not report. An array that names `D1` and
     `D2` once each, with any outcomes, passes the id check.
+12. Closure (v): three `check` replies, a `DRIFT:` with no array, a `DRIFT:`
+    whose array does not parse, and a `DRIFT:` whose array holds an item with
+    no `id`, are each refused by the engine and escalate to a person.
 
 ### 3.6 What would show this decision wrong
 
