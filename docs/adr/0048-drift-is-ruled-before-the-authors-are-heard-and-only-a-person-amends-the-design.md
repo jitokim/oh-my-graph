@@ -282,7 +282,7 @@ token, a longer word (`NO_DRIFTING`), or a bare `DRIFT` with no colon
 
 One gap, stated: the engine checks only the token. A `DRIFT:` whose JSON is
 missing or does not parse still passes the check, and the interview and the
-ruling see it as written. This record does not close that gap (§3.5).
+ruling see it as written. This record does not close that gap (§3.2).
 
 **Branch 1: ADR 0045 is accepted and merged.** Use its `pause_when` gate after
 `rule` (ADR 0045 draft §2.1). On a NO_DRIFT path, `rule` replies `NO_DRIFT`, the
