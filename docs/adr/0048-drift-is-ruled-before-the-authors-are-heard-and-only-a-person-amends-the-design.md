@@ -337,7 +337,12 @@ the captain in five ways:
 
 - **(i) The Makefile route** (§1.3). `fix` edits the design and a Makefile
   that rewrites the lock, and runs `make`. The engine-run baseline then
-  passes (`graphs/fragments/drift-nego.yaml:160-163`).
+  passes (`graphs/fragments/drift-nego.yaml:160-163`). `fix` is not the only
+  node that can do this. `impl` holds `Edit`, `Write` and `Bash(make *)` under
+  `dontAsk` (`graphs/adr-driven-dev.yaml:175-176`), and so do the review
+  rounds' `apply` (`graphs/fragments/repair-round.yaml:113-114`) and
+  `finalize` (`graphs/adr-driven-dev.yaml:360-361`). Any of them can change
+  the design, the requirements or the lock.
 - **(ii) A ruling that dismisses the drift.** `rule` answers `NO_DRIFT` to a
   report that lists DRIFT items, or closes a design-level item as
   accept-deviation. `rule`'s `result_matches` admits `NO_DRIFT` whatever the
@@ -364,12 +369,28 @@ the captain in five ways:
 **Maintainer decision, 2026-12-29: all five are closed.** The implementation
 is left to a follow-up issue. Each mechanism below is *not yet existing*:
 
-- **(i) closed by an escalation on `fix`'s diff.** The run escalates to a
-  person, whatever `fix` answers, if `fix`'s diff touches the design, the
-  requirements or the lock file, or makes **any** change to the Makefile, to
+- **(i) closed by an escalation on `fix`'s diff, and by a sha256 comparison
+  against the locked files.** The run escalates to a person, whatever `fix`
+  answers, if `fix`'s diff touches the design, the requirements or the lock
+  file, or makes **any** change to the Makefile, to
   `scripts/drift-baseline.sh`, or to any other script the verify command calls.
   Any Makefile target counts, because `fix`'s verify runs `make` and any
-  target could rewrite the lock.
+  target could rewrite the lock. And the baseline compares the sha256 of the
+  design, the requirements and the lock, as recorded at the `design-lock`
+  gate, with the current files. If any of them differs, the run escalates to
+  a person, whichever node changed it: `impl`, `fix`, a review round's
+  `apply` or `finalize`. The engine runs that comparison at `drift/baseline`,
+  after `nego/fix`, and after each later node that holds a write tool
+  (`round1/apply`, `round2/apply`, `finalize`). The recorded shas, the
+  comparison's baseline, live where no node can write them: in the engine's
+  run state, `~/.oh-my-graph/runs/<run-id>/state.json` (DESIGN.md:2682),
+  outside the working tree. They change only when a person passes a human
+  gate, `design-lock` or the amend-design gate. The reason: a file inside the
+  repository can be rewritten by any node that holds `Edit` or `make`, as the
+  Makefile route shows, so a baseline kept there would pass on whatever the
+  node wrote. Without ADR 0045 there is no amend-design gate: a person who
+  amends the design starts a new run, whose `design-lock` records the new
+  shas, and a `--retry-failed` keeps the old ones and escalates.
 - **(ii) closed by an engine check of the ruling against the report.** The
   engine counts DRIFT items over `check`'s **whole** reply, not only its first
   line. A reply of `NO_DRIFT` followed by `DRIFT: [...]` counts as having
@@ -552,7 +573,9 @@ design-fitness question, "does the implementation match the ADR"
 in the first PR, because it also asks whether the ADR "survive[s] contact with
 the real code", which the check does not ask. Dogfooding (issue #386, Plan
 step 3) decides whether to narrow it. The rounds' apply nodes and `finalize`
-can still edit code after the check; that drift is not checked (§3.2).
+can still edit code after the check; that drift is not checked (§3.2). A
+change they make to the design, the requirements or the lock is caught by
+closure (i)'s sha256 comparison and escalates (§2c).
 
 **What it costs per run**, as counts, not dollars. Today the graph is eleven
 runtime nodes, eleven claude sessions and four `make local` runs
@@ -590,8 +613,10 @@ sessions answer at once (§2b). No cost here was measured.
 - No `ledger` measure (§1.1). A requirement read from the run record needs a
   reader the baseline script does not have.
 - Edits made after `nego` (round applies, `finalize`) are not drift-checked.
-  The lock still protects the design and requirements files only if a later
-  verify re-runs the baseline, and none does.
+  Their code changes are not judged against the design. A change they make to
+  the design, the requirements or the lock is caught: closure (i) compares
+  those files' sha256 with the shas recorded at `design-lock` after each of
+  them, and escalates (§2c).
 - A malformed `DRIFT:` report is not an open gap. One whose JSON is missing,
   does not parse, holds an item with no id, or is an array with zero items
   (`DRIFT: []`) is a closed path: closure (v) refuses it and escalates to a
@@ -637,7 +662,15 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
   - (i) an escalation to a person, whatever `fix` answers, when `fix`'s diff
     touches the design, the requirements or the lock file, or changes the
     Makefile (any target), `scripts/drift-baseline.sh`, or any other script
-    the verify command calls;
+    the verify command calls; and a sha256 comparison, function
+    `checkLockedShas` in a new file `internal/coordinator/designlock.go`
+    (both *not yet existing*), of the design, the requirements and the lock
+    against the shas recorded at `design-lock`, run at `drift/baseline`,
+    after `nego/fix`, `round1/apply`, `round2/apply` and `finalize`, that
+    escalates to a person on any difference, whichever node made it. The
+    shas are written to the run's `state.json`, outside the working tree, by
+    function `recordLockedShas` in the same new file (*not yet existing*),
+    only when a person passes `design-lock` or the amend-design gate;
   - (ii) an engine check that counts DRIFT items over `check`'s whole reply
     and refuses `rule`'s `NO_DRIFT` when there is at least one, and that
     escalates a design-level item `rule` closed as accept-deviation, with
@@ -685,7 +718,12 @@ All on loaded graphs and the fake runner; no real model.
    target other than the verify target), `scripts/drift-baseline.sh` or a
    script the verify command calls, escalates to a person even when `fix`
    answers `PASS` and the verify passes. A diff that touches none of them
-   does not.
+   does not. Separately, with shas recorded at `design-lock`: a change to the
+   design, the requirements or the lock made by `impl`, by `nego/fix`, by
+   `round1/apply` or `round2/apply`, or by `finalize`, each on the fake
+   runner, escalates to a person, including when the lock is rewritten to
+   match the edited files. No node's change moves the recorded shas; only a
+   person passing `design-lock` or the amend-design gate does.
 9. Closure (ii): a `check` reply of `NO_DRIFT` followed by `DRIFT:` and one
    item, and a plain `DRIFT:` reply, each make the engine refuse `rule`'s
    `NO_DRIFT`. A bare `NO_DRIFT` reply lets it pass. A design-level item ruled
