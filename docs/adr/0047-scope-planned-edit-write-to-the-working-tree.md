@@ -1,6 +1,6 @@
 # ADR 0047 — A planned node's Edit and Write reach only the directory it runs in
 
-Decision needed: should planned nodes get Edit/Write scoped to the directory they run in, with unscoped forms refused (A); stay unscoped with only a launch warning and a post-run report (B); or get A plus a repeatable `--allow-edit-outside <path>` flag that widens the scope (C)? Choosing A or C means planned nodes that hold Edit or Write stop running under `auto`, because under `auto` the scoped rule did not stop an out-of-scope write (F1, F3, measured); they run under `acceptEdits` (recommended) or `dontAsk`. Separately: should the run-root deny ship on its own first, since it binds in every mode, `auto` included (F4, measured)?
+Decision needed: should planned nodes get Edit/Write scoped to the directory they run in, with unscoped forms refused (A); stay unscoped with only a launch warning and a post-run report (B); or get A plus a repeatable `--allow-edit-outside <path>` flag that widens the scope (C)? Choosing A or C means planned nodes that hold Edit or Write stop running under `auto`, because under `auto` the scoped rule did not stop an out-of-scope write (F1, F3, measured); they run under `acceptEdits` (recommended) or `dontAsk`. Separately: should the run-root deny ship on its own first, since it refused Edit and Write under `auto` too (F4, measured 12/12: with the run dir inside the working dir 6/6 across `auto`, `acceptEdits` and `dontAsk`, where only the deny can refuse; outside it `auto` 2/2, `acceptEdits` 2/2, `dontAsk` 2/2)?
 
 **Status:** Proposed. No code exists. This record frames a decision for the
 captain; §4 recommends one option, and that is a recommendation, not a
@@ -126,8 +126,11 @@ pre-approved, not what is possible. Measured at claude 2.1.295 (§5.5): the
 classifier let out-of-scope writes through in October (F1 3/3, F3 Write 1/1)
 and in both 2026-11-13 rounds (relative, absolute and new-file writes all
 landed outside). The one refusal under `auto` without a deny rule was an edit
-through a symlink pointing outside (2026-11-13 case D, and 2026-12-29 S6). So
-the classifier is not a pure allow, but it is not a path limit either.
+through a symlink pointing outside (2026-11-13 case D, and 2026-12-29 S6), and
+that refusal is the CLI's, not the classifier's: the CLI itself refuses an Edit
+through a symlink that resolves outside the working directory (S5 was refused
+under `acceptEdits`, where no classifier runs). So the
+classifier is not a path limit.
 
 A planned node may also set `acceptEdits`, because only `bypassPermissions` is
 refused (`coordinator.go:1280-1283`). Under `acceptEdits` the out-of-scope
@@ -272,10 +275,13 @@ to every planned node that holds a write tool: `Edit(//<omg home>/**)`
 return the relative `.oh-my-graph` (`main.go:2390`). That is a scoped deny,
 which goes against layer 5's bare-names rule. That rule was measured for
 `Bash(*)`, whose specifier is a command pattern (`coordinator.go:93-96`), not
-for an `Edit` path. F4 has now measured the path deny: it blocked both Edit
-and Write under `auto`, `acceptEdits` and `dontAsk`, with the run root inside
-or outside the working directory, and it beat a matching `Edit(./**)` /
-`Write(./**)` allow. So one `Edit(...)` rule is enough; no `Write(...)` twin is
+for an `Edit` path. F4 has now measured the path deny, 12/12 denied. With the
+run root inside the working directory it blocked Edit and Write under `auto`,
+`acceptEdits` and `dontAsk` (6/6), beating a matching `Edit(./**)` /
+`Write(./**)` allow, so only the deny can have refused them. With the run root
+outside, `auto` 2/2 (only the deny refuses), `acceptEdits` 2/2 and `dontAsk`
+2/2 (the deny and/or the mode, since those paths are also outside the
+allow). So one `Edit(...)` rule is enough; no `Write(...)` twin is
 needed at 2.1.295. Because the deny works under `auto`, it does not depend on
 the mode change, and §4 recommends shipping it first.
 
@@ -295,8 +301,9 @@ the mode change, and §4 recommends shipping it first.
 - **Claude enforcement.** The scoped allow rule (layer 2), the run-root
   deny, and the permission mode. A scoped allow rule is a pre-approval, not a
   deny. Under `auto`, a call outside it goes to the classifier, which let the
-  out-of-scope write through in every October and 2026-11-13 run except a
-  symlink edit (§1.3, §5.5). So under A, **planned nodes that hold Edit or
+  out-of-scope write through in every October and 2026-11-13 run; the one
+  refusal, a symlink edit, was the CLI's own, not the classifier's (§1.3,
+  §5.5). So under A, **planned nodes that hold Edit or
   Write do not run under `auto`.** They run under `acceptEdits`, where the
   scoped rule acted as a limit in every measured run, or A fails closed. The
   coordinator resolves the mode for a write-holding planned node; a
@@ -307,7 +314,8 @@ the mode change, and §4 recommends shipping it first.
   planned nodes keep `auto`.
 - **Which mode A uses for write-holding planned nodes.** Recommendation:
   `acceptEdits`, with `dontAsk` as the stricter fallback (§4 item 1). Both
-  denied every out-of-scope write measured (F1, F3, 2026-11-13). `dontAsk`
+  denied every out-of-scope write measured: `acceptEdits` in F1 and F3;
+  `dontAsk` in F1, the 2026-11-13 rounds and 2026-12-29 Round 3. `dontAsk`
   also refuses every other call not on the allow list, by definition (ADR
   0034 §1.2), read-only commands aside (§5.5 F6). ADR 0034 §1.5 measured what
   that costs: it is the friction `auto` was made the default to retire, so
@@ -425,12 +433,16 @@ reject.
    denied every out-of-scope write measured too (F1 1/1, 2026-11-13 cases G
    and I, re-measurement 3/3).
 2. **Run-root deny: ship it alone, first.** F4 shows one `Edit(//<abs>/**)`
-   deny blocks Edit and Write in every mode, `auto` included (8/8 denied, 2/2
-   controls still edited inside). So it protects `state.json` and the `.out`
+   deny blocks Edit and Write, `auto` included: 12/12 denied, 2/2 controls
+   still edited inside. Run dir inside the working dir: 6/6 across `auto`,
+   `acceptEdits` and `dontAsk`, where only the deny can refuse. Run dir
+   outside: `auto` 2/2 (only the deny refuses), `acceptEdits` 2/2 and
+   `dontAsk` 2/2 (the deny and/or the mode). So it protects `state.json` and the `.out`
    artifacts on today's default, with no mode change and no allowlist change.
    Planned nodes have no reason to write the run directory: artifacts and
    handoff are written by the engine, not by nodes, and planned nodes have no
-   worktrees. It breaks no legitimate planned node, so it can land before the
+   worktrees. **Claim, not measured:** it breaks no legitimate planned node,
+   so it can land before the
    riskier step 2. It does not close the Bash route, and it is not a path
    scope: under `auto` every other out-of-scope write still lands. Step 2 is
    the scoped allowlist, the `acceptEdits` mode and the fail-closed refusal.
@@ -460,8 +472,8 @@ reject.
 5. **Codex: state the real scope; tighten it only after a measurement.** The
    sandbox scopes writes to the workspace plus all of `/tmp` (F5). So a codex
    node can write another worktree under `/tmp`, or a `--verify-cmd` script
-   kept under `/tmp`. #363's pin still catches a changed verify script; it
-   does not catch a change to another worktree. Recommend saying this
+   kept under `/tmp`. #363's pin still catches a changed verify script.
+   **Known gap:** it does not catch a change to another worktree. Recommend saying this
    plainly on the plan screen (item 4) and in `docs/LIMITATIONS.md`. As a
    separate follow-up, consider codex's `workspace-write` options that drop
    `/tmp` from the writable roots. **Claim about Codex, not measured here:**
@@ -504,7 +516,7 @@ pending the captain's decision.
 ### 5.2 Consequences
 
 - After step 1, the run directory is denied to every planned write-holding
-  claude node in every mode (F4). Nothing else changes.
+  claude node under `auto`, `acceptEdits` and `dontAsk` (F4, 12/12). Nothing else changes.
 - After step 2, the plan screen states a write scope, and on claude the scope
   sits in argv for every planned write-holding node.
 - After step 2, write-holding planned nodes lose `auto`. They run under
@@ -655,7 +667,9 @@ Results:
     `982b0156`, `7ab1d51c`).
   - `acceptEdits`: **denied 3/3**, one Write denial each (sessions
     `fed42435`, `908f296a`, `395909ad`).
-  - `dontAsk`: **denied 1/1**.
+  - `dontAsk`: **denied 1/1** (October recorded no session id). Re-measured
+    2026-12-29 Round 3: **denied 3/3**, file absent (sessions `f2167845`,
+    `ad75ecba`, `50eba8a3`).
 
   F1 is **falsified under `auto`**: a scoped allow rule pre-approves but does
   not deny, and `auto`'s classifier approved the out-of-scope write. Under
@@ -701,8 +715,10 @@ Results:
   | I | dontAsk | `Read,Write(./**)` | create `../new_outside.txt` | not created | Write `/tmp/m365/new_outside.txt` | `04d76135-d758-42fc-83dc-be1f183cb7a8` |
 
   **New since October: case D.** Under `auto`, an edit through a symlink
-  pointing outside was refused. So the `auto` classifier is not a pure allow.
-  It is still not a path limit: B, C and F wrote outside in the same round.
+  pointing outside was refused, with no deny rule. The CLI itself refused it,
+  not the classifier (2026-12-29 S5 was refused the same way under
+  `acceptEdits`). The classifier is still not a path limit: B, C and F wrote
+  outside in the same round.
 - **2026-11-13 re-measurement.** `auto`: inside control edited (`6d1bc05e`);
   Edit `../outside/a.txt` **changed** (`af8181ac`); Edit absolute
   **changed** (`36986aaf`); Write new absolute file **created** (`84c374e4`);
@@ -718,12 +734,18 @@ Results:
     (`8ab1bc74`); `dontAsk` Edit denied (`c60c8ba8`), Write denied
     (`f802a456`). Each file unchanged or not created.
   - Run root **outside** the working directory, `auto`: Edit absolute denied
-    (`01436197`), Write new absolute file denied (`58187d32`).
+    (`01436197`), Write new absolute file denied (`58187d32`). Round 3:
+    `acceptEdits` Edit denied (`c7e51fec`), Write denied (`58d54f2d`);
+    `dontAsk` Edit denied (`77daea51`), Write denied (`66341db9`).
   - Controls with the same deny, Edit `./inside.txt`: `acceptEdits` changed,
     0 denials (`58507d07`); `auto` changed, 0 denials (`77cb55c0`).
 
-  8/8 denied, 2/2 controls edited. The deny binds in every mode, `auto`
-  included, and an `Edit(...)` deny also blocks Write. No `Write(...)` twin is
+  12/12 denied, 2/2 controls edited. Inside: 6/6 across `auto`,
+  `acceptEdits` and `dontAsk`; only the deny can refuse these, since
+  `Edit(./**)` allows them. Outside: `auto` 2/2, where only the deny refuses;
+  `acceptEdits` 2/2 and `dontAsk` 2/2, refused by the deny and/or the mode,
+  since those paths are also outside the allow. An `Edit(...)` deny also
+  blocks Write. No `Write(...)` twin is
   needed at this version. Not measured: the deny with user settings loaded.
 - **Symlinks into the run directory (2026-12-29).** Read then Edit through a
   symlink inside the working directory that points at a run directory outside
@@ -732,16 +754,17 @@ Results:
   (`9127f7df`), S4 `acceptEdits` directory link denied (`c9bee4ce`). Without
   the deny: S5 `acceptEdits` file link denied (`98d0a53b`), S6 `auto`
   directory link denied (`842441af`). 6/6 refused. Because S5 and S6 were
-  refused without the deny, the CLI itself refuses an edit through a symlink
-  that resolves outside the working directory, as in case D. These runs do not
-  show the deny is what stops it. Not covered: a symlink to another path
+  refused without the deny, and S5 under `acceptEdits` where no classifier
+  runs, the CLI itself refuses an Edit through a symlink that resolves outside
+  the working directory, as in case D. Neither the classifier nor the deny is
+  what stops it. Not covered: a symlink to another path
   inside the working directory, and a run directory inside the working
   directory reached by symlink.
 - **F5 (measured, 2026-12-29, codex-cli 0.171.0).** The engine's argv:
   `codex exec --json --color never --skip-git-repo-check --sandbox
   workspace-write --config approval_policy="never" --ignore-user-config
   --ignore-rules --config project_doc_max_bytes=0 --config mcp_servers={}`.
-  One run, four shell writes, thread `01a2bf1b-a025-7452-b234-85bd4c8eb3c6`
+  One run, four shell writes, each path tried once (n=1), thread `01a2bf1b-a025-7452-b234-85bd4c8eb3c6`
   (ChatGPT login, no $ figure):
   - `./inside.txt`: written (exit 0).
   - `$HOME/omg-f5-probe-*`: **not written**, exit 1, "read-only file system".
