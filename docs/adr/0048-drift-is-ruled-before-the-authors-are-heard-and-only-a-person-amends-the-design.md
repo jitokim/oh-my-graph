@@ -284,8 +284,8 @@ As built, the engine checks only the token: a `DRIFT:` whose JSON is missing
 or does not parse still passes the check, and the interview and the ruling see
 it as written. That path is closed by the engine check decided in §2c (v)
 (*not yet existing*): a `DRIFT:` report whose array is missing, does not parse,
-holds an item with no id, or is empty is refused, and the run escalates to a
-person.
+holds an item with no id or an empty id, holds two items with the same id, or
+is empty is refused, and the run escalates to a person.
 
 **Branch 1: ADR 0045 is accepted and merged.** Use its `pause_when` gate after
 `rule` (ADR 0045 draft §2.1). On a NO_DRIFT path, `rule` replies `NO_DRIFT`, the
@@ -364,11 +364,12 @@ the captain in five ways:
   left, `fix` answers `PASS`, and the amend-design never reaches a person
   (`graphs/fragments/drift-nego.yaml:132-138`, `:148`).
 - **(v) A malformed DRIFT report.** `check` answers `DRIFT:` with no array, an
-  array that does not parse, an item with no id, or an empty array (`[]`). The
-  token passes
+  array that does not parse, an item with no id or an empty id, two items with
+  the same id, or an empty array (`[]`). The token passes
   `check`'s `result_matches` (`graphs/fragments/drift-check.yaml:135`). (ii)
   and (iv) count ids in that report, so with no id to count, a `RESOLVED: []`
-  or `NO_DRIFT` ruling would pass both.
+  or `NO_DRIFT` ruling would pass both. With two items named `D1`, one ruling
+  for `D1` would cover both, and one of them would go unruled.
 
 **Maintainer decision, 2026-12-29: all five are closed.** The implementation
 is left to a follow-up issue. Each mechanism below is *not yet existing*:
@@ -425,8 +426,11 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   under `RESOLVED:` to `fix`.
 - **(v) closed by an engine check of the report's shape.** When `check`
   answers `DRIFT:` (anywhere in its **whole** reply, as for closure (ii)) and
-  the JSON array is missing, cannot be parsed, or holds an item with no `id`,
-  the engine refuses the reply and escalates to a person. (v) also covers a
+  the JSON array is missing, cannot be parsed, or holds an item with no `id`
+  or an empty `id`, the engine refuses the reply and escalates to a person.
+  Report ids must be non-empty and distinct: a report in which two items carry
+  the same `id` is malformed too, and is refused and escalated the same way,
+  because one ruling for that id could not rule each item. (v) also covers a
   `DRIFT:` reply whose array is empty (`DRIFT: []`). It parses, but a `DRIFT:`
   report with zero items is malformed: when there is no difference, `check`
   must answer `NO_DRIFT`. So the engine refuses it and escalates to a person;
@@ -628,8 +632,9 @@ sessions answer at once (§2b). No cost here was measured.
   those files' sha256 with the shas recorded at `design-lock` after each of
   them, and escalates (§2c).
 - A malformed `DRIFT:` report is not an open gap. One whose JSON is missing,
-  does not parse, holds an item with no id, or is an array with zero items
-  (`DRIFT: []`) is a closed path: closure (v) refuses it and escalates to a
+  does not parse, holds an item with no id or an empty id, holds two items
+  with the same id, or is an array with zero items (`DRIFT: []`) is a closed
+  path: closure (v) refuses it and escalates to a
   person (§2b, §2c).
 
 ### 3.3 Alternatives considered
@@ -703,7 +708,8 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
   - (v) an engine check, function `checkDriftReport` in the same new file
     `internal/coordinator/driftruling.go` (*not yet existing*), that refuses a
     `DRIFT:` reply whose array is missing, cannot be parsed, holds an item
-    with no `id`, or holds zero items, and escalates to a person.
+    with no `id` or an empty `id`, holds two items with the same `id`, or
+    holds zero items, and escalates to a person.
 - Documentation that changes with that PR: DESIGN.md's drift section
   (DESIGN.md:764-869), the `adr-driven-dev` header, and a changelog fragment.
 
@@ -756,9 +762,11 @@ All on loaded graphs and the fake runner; no real model.
     outcome is unknown (`"outcome":"ignore"`); and `AMEND_DESIGN:` whose
     items are all fix-code or accept-deviation. `AMEND_DESIGN:` with `D1` as
     amend-design reaches the amend-design stop, not `fix`.
-12. Closure (v): four `check` replies, a `DRIFT:` with no array, a `DRIFT:`
+12. Closure (v): six `check` replies, a `DRIFT:` with no array, a `DRIFT:`
     whose array does not parse, a `DRIFT:` whose array holds an item with
-    no `id`, and `DRIFT: []`, are each refused by the engine and escalate to a
+    no `id`, a `DRIFT:` whose array holds an item with `"id":""`, a `DRIFT:`
+    whose array holds two distinct items both with `"id":"D1"`, and
+    `DRIFT: []`, are each refused by the engine and escalate to a
     person. Against each of them, `DRIFT: []` included, `rule` is never
     run, so no ruling, `RESOLVED: []` included, reaches the id check.
 
