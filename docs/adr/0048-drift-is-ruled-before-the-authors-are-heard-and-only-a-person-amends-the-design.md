@@ -1,0 +1,525 @@
+# ADR 0048 — Drift is ruled before the authors are heard, a negotiation runs one round, and only a person amends the design
+
+**Decision needed:** the captain accepts or rejects each of the five
+recommendations in §2 (a–e) on its own. Two of them (c, d) record maintainer
+decisions taken on 2026-12-29; the other three are open.
+
+**Status:** Proposed.
+
+**Date:** 2026-12-29
+
+**Issue:** [#386](https://github.com/jitokim/oh-my-graph/issues/386).
+`adr-driven-dev` reviews the design before any code, but nothing after `impl`
+asks whether the code still does what the design says.
+
+**Where the addresses point.** Every `file:line` below points at commit
+`3b09777c2de22ebf7e1494b444d80be111d00097` (`main` when this branch,
+`docs/adr-0048-drift-check-nego`, left it), and each was read there. Three
+sources are not in the repository at that commit: the issue #386 body and its
+2026-10-15 design-input comment, the ADR 0045 draft (PR #390, head `3b994d4`,
+not merged), and the 2026-10-16 lab review of that draft. They are cited by
+section or by date, never by line. Anything this record proposes that does not
+exist yet is marked *not yet existing*.
+
+## 1. The design as built
+
+`drift-review` ships today and cites two fragments, `drift-check` and
+`drift-nego` (`graphs/drift-review.yaml:4-7`). After the load-time splice
+(ADR 0013, `docs/adr/0013-a-fragment-is-a-load-time-node-splice-not-a-runtime-concept.md:37-42`)
+it is five ordinary nodes in one chain: `drift/baseline`, `drift/check`,
+`nego/interview`, `nego/rule`, `nego/fix`
+(`internal/graph/drift_review_test.go:86-100`). No other shipped graph cites
+either fragment (`internal/graph/drift_review_test.go:11-14`).
+
+### 1.1 The requirements list and its measurement kinds
+
+The change is judged against a requirements file, one entry per line, exactly
+five `|`-separated fields: `ID | measure | source | check | text`
+(`scripts/drift-baseline.sh:33-45`, DESIGN.md:790-803).
+
+- `measure` is `invariant` or `llm` (`scripts/drift-baseline.sh:40`). Any
+  other value is refused as `unknown measure`
+  (`scripts/drift-baseline.sh:195-197`, tested at
+  `cmd/oh-my-graph/drift_baseline_script_test.go:104`).
+- An `invariant` entry's `check` is a shell command that exits 0 when the
+  requirement holds. An `llm` entry's `check` is a short check name
+  (`scripts/drift-baseline.sh:42-43`).
+- An empty source or an empty check is an error
+  (`scripts/drift-baseline.sh:199-200`), and so are an empty ID and a
+  duplicate ID (`scripts/drift-baseline.sh:194`, `:201-208`).
+
+**Where the files differ from the issue.** The 2026-10-15 design-input comment
+on #386 lists three kinds: `invariant`, `llm` and `ledger` ("read from the run
+record"). The shipped format has **no `ledger` kind**: a `ledger` entry fails the
+baseline as an unknown measure. Nothing in the repository reads a requirement
+from the run record. This record does not add one (§3.2).
+
+### 1.2 Deterministic first
+
+`drift/baseline` is a `claude-run` node whose session is told only to reply
+`PASS` (`graphs/fragments/drift-check.yaml:68-71`), under `Read` and
+`permission_mode: plan` (`:73-74`). Its verdict is its `verify:`, the bound
+`baseline_command`, which the **engine** runs and judges by exit code
+(`graphs/fragments/drift-check.yaml:59-65`, `:79`). This is ADR 0016's rule
+that evidence is a command the engine runs, not a model's account of itself
+(`docs/adr/0016-build-evidence-is-a-user-supplied-engine-command.md:106-111`).
+
+The shipped command is `scripts/drift-baseline.sh <design> <requirements-file>
+<lock-file> [head]` (`scripts/drift-baseline.sh:52`). It runs four steps and
+stops at the first failure (`scripts/drift-baseline.sh:5-17`):
+
+1. HEAD: when `head` is given, the checked-out commit must be `head`
+   (`:123-139`).
+2. LOCK: the lock pins the design and the requirements file (`:141-176`).
+3. FORMAT: every entry is well formed (`:178-215`).
+4. INVARIANTS: every `invariant` check passes, run with `sh -c`; a failure
+   prints `<id> <source> <first output line>` (`:217-238`, `:232-234`).
+
+On success it prints `OK <n> invariant, <m> llm` (`:240`). It exits 0, 1 on a
+finding, 2 on a usage error (`:54-55`). `drift/check` depends on
+`drift/baseline` (`graphs/fragments/drift-check.yaml:83`), so with
+halt-on-fail no model judges drift until the baseline passes
+(`graphs/fragments/drift-check.yaml:62-64`). `drift-review` appends `head` to
+the bound command (`graphs/drift-review.yaml:99-102`).
+
+The check then judges **only** the `llm` entries; the `invariant` ones have
+already passed (`graphs/fragments/drift-check.yaml:90-94`).
+
+### 1.3 The baseline lock, and who may update it
+
+The lock pins the design and the requirements file by sha256, and must have an
+entry for both (`scripts/drift-baseline.sh:10-15`). A missing lock, an unpinned
+file, or a pinned file that is missing or changed fails the baseline
+(`scripts/drift-baseline.sh:143-146`, tests at
+`cmd/oh-my-graph/drift_baseline_script_test.go:146-150`, `:237-244`).
+
+The script never writes the lock. A person does, with `sha256sum <design>
+<requirements-file> > <lock-file>`, and doing so is how the owner says the new
+text is the spec (`scripts/drift-baseline.sh:22-29`,
+`graphs/drift-review.yaml:71-77`). A test holds that no outcome rewrites it
+(`cmd/oh-my-graph/drift_baseline_script_test.go:246-268`).
+
+**Where the files differ from the issue.** The design-input comment says the
+lock pins "the design and prompt files". The shipped lock pins the design and
+the **requirements file**. No prompt file is pinned.
+
+`nego/fix`'s `verify:` re-runs the baseline before the suite:
+`{{ with.baseline_command }} && {{ with.verify_command }}`
+(`graphs/fragments/drift-nego.yaml:216`). A fix that edits the design, the
+requirements or the lock fails there, whatever it replies
+(`graphs/fragments/drift-nego.yaml:155-164`). `drift-review` binds that
+command without `head`, because `fix` commits and moves HEAD
+(`graphs/drift-review.yaml:122-127`).
+
+### 1.4 What drift-check prints
+
+`drift/check` is read-only: `Read`, `Grep`, `Glob`, `Bash(git *)`, under
+`permission_mode: plan` (`graphs/fragments/drift-check.yaml:127-128`). It
+reads the design, the requirements and `git diff base..head`
+(`:89-96`), and finds the commit behind each item with `git log` and
+`git blame` (`:103-104`). Its reply must start with one of two bare tokens
+(`:106-122`):
+
+- `NO_DRIFT`: nothing found.
+- `DRIFT:` followed by one fenced JSON array, one object per item, with the
+  fields `id`, `req`, `clause`, `expected`, `actual`, `evidence`, `commit` and
+  `subject` (`:115-122`). `req` is a requirement ID, or `"unlisted"` for a gap
+  no requirement covers (`:101-102`).
+
+The check never sees the authors' reasons and never judges whether a deviation
+is justified (`graphs/fragments/drift-check.yaml:38-43`).
+
+**Where the files differ from the issue.** The issue asks each item to name
+"the node that produced it". The shipped item names the **commit** and its
+subject, not a node (`graphs/fragments/drift-check.yaml:44-48`).
+
+### 1.5 The drift-nego nodes
+
+Three nodes, `interview → rule → fix`, each a fresh session with
+`handoff: artifact` (`graphs/fragments/drift-nego.yaml:5`, `:12-23`;
+`internal/graph/drift_review_test.go:130-134`).
+
+- **interview** speaks for the author of each named commit. It reads
+  `git show <commit>`, diff and message, says why the code differs and
+  whether the author holds the design or the code right, and does not rule
+  (`graphs/fragments/drift-nego.yaml:71-81`). It answers `NO_DRIFT` or
+  `INTERVIEWED:` with a JSON array of `id`, `why`, `holds`, `evidence`
+  (`:90-93`). It is read-only under `plan` (`:98-99`).
+- **rule** reads the check's report and the interview, reads the design and
+  code itself, and gives every item one outcome (`:106-126`). It holds no
+  write tool and runs under `plan` (`:143-144`).
+- **fix** applies the fix-code items only, commits them, and does not re-rule
+  (`:175-178`). It holds `Edit`, `Write`, `git` and `make` under `dontAsk`
+  (`:204-205`), and is judged by the engine-run baseline and suite (`:216`).
+
+The report crosses into `drift-nego` as a binding,
+`check_report: "{{ artifacts.drift | inline }}"`
+(`graphs/drift-review.yaml:118`), rewritten after the splice to
+`drift/check` (`internal/graph/drift_review_test.go:101-106`).
+
+### 1.6 The three outcomes, and where each is recorded
+
+`rule` replies `NO_DRIFT`, `RESOLVED:` (no item is amend-design) or
+`AMEND_DESIGN:` (at least one is), each followed by a JSON array of `id`,
+`outcome`, `reason` (`graphs/fragments/drift-nego.yaml:132-138`).
+
+| outcome | what it means (`drift-nego.yaml:121-125`) | where it is recorded |
+| --- | --- | --- |
+| fix-code | the design is right; the code changes | `rule`'s artifact, then `fix`'s commits, each with the oh-my-graph trailer (`drift-nego.yaml:184-187`) |
+| accept-deviation | the code may differ; say why | `rule`'s artifact only, as the item's `reason`; `fix` leaves it alone (`drift-nego.yaml:176-177`) |
+| amend-design | the design must change; a person's call | `rule`'s **failed** artifact, `failed/nego~rule.out` (`graphs/drift-review.yaml:39-41`); the design edit and the new lock are the person's, outside the run |
+
+A node's artifact is its recorded output in the run directory (DESIGN.md:872-873).
+So accept-deviation is "in the run record" only in that sense. No ledger field,
+snapshot field or design file carries it.
+
+The amend-design stop is a **deliberate failed check**. `rule`'s
+`result_matches` admits only `NO_DRIFT` and `RESOLVED:`
+(`graphs/fragments/drift-nego.yaml:148`), so an `AMEND_DESIGN:` reply fails the
+node and halt-on-fail stops the run before `fix`
+(`graphs/fragments/drift-nego.yaml:25-33`; test at
+`internal/graph/drift_review_test.go:175-200`). `rule` retries only on
+`nonzero_exit`, never on `result_mismatch`, so a retry cannot re-roll the stop
+into a pass (`graphs/fragments/drift-nego.yaml:149-153`; test at
+`internal/graph/drift_review_test.go:279-292`).
+
+## 2. The open questions
+
+Each is one recommendation. The captain accepts or rejects it.
+
+### 2a. Separate sessions, and a fresh interview
+
+**Recommendation: keep drift-check and drift-nego in separate fresh sessions,
+and keep the interview a fresh session that reads the author's commits and
+messages, as built.**
+
+Why the split stays. A checker that reads the reason first explains the drift
+away (issue #386, "Why separate"; `graphs/fragments/drift-check.yaml:38-43`;
+DESIGN.md:782-786). The order is structural: `check` runs and passes before
+`interview` starts, and every node hands on an artifact, not a session
+(`internal/graph/drift_review_test.go:89-100`, `:130-134`).
+
+Why resuming the author's own session stays deferred. There are two cases.
+
+- **The author ran in an earlier run** (the `drift-review` case: the commits
+  under review were made before it started). That is cross-run session reuse.
+  ADR 0008 deferred it: a resumed id can expire after about 30 days, lookup is
+  scoped to the directory the session was made in, and resume re-hydrates the
+  whole transcript, so it costs more each time
+  (`docs/adr/0008-cross-run-session-reuse-is-deferred.md:33-43`). ADR 0036 has
+  since superseded 0008 and **rejected** it outright
+  (`docs/adr/0036-cross-run-session-reuse-is-rejected.md:3-10`, `:205-208`). So
+  this case is closed, not deferred.
+- **The author ran in the same run** (the `adr-driven-dev` case of §2e:
+  `impl` wrote the code). `handoff: session` resumes exactly one parent's
+  session, and only a direct parent's (`internal/graph/validate.go:753`,
+  DESIGN.md:877-881). The interview's parent is `drift/check`, not `impl`.
+  Making it `impl`'s session child would put the interview before the check,
+  or the check inside the author's context, which undoes the split above. A
+  report can also name commits from several nodes; one node resumes at most
+  one session. And a retry starts cold by design
+  (`internal/schedule/scheduler.go:1369-1371`), so a retried interview would
+  silently lose the resume.
+
+What would have to change to revisit it:
+
+1. A drift item names the **session** behind a change, not only its commit
+   (today it names the commit: `graphs/fragments/drift-check.yaml:44-48`).
+2. The engine lets a node resume a session that is not its direct parent's,
+   which relaxes the one-parent rule ADR 0036 §2.5 and F6 rely on
+   (`docs/adr/0036-cross-run-session-reuse-is-rejected.md:480-490`, `:619-624`).
+3. For authors in earlier runs: ADR 0036 is overturned first, on its own
+   falsifiers (`docs/adr/0036-cross-run-session-reuse-is-rejected.md:567-624`).
+4. Evidence that a fresh interview misstates authors often enough to matter
+   (§3.5).
+
+### 2b. NO_DRIFT, exactly, and the two branches
+
+**Definition (as built, recommended to keep).** The NO_DRIFT verdict is a
+`drift/check` reply whose first characters, after optional whitespace and
+markdown emphasis (`*`, `_`, `` ` ``), are `NO_DRIFT` followed by a word
+boundary. The pattern is `^[*_`\s]*(NO_DRIFT\b|DRIFT[*_`\s]*:)`
+(`graphs/fragments/drift-check.yaml:135`). Text after the token is allowed
+(`internal/graph/drift_review_test.go:148`).
+
+A reply is **malformed** when it starts with any line of preamble, another
+token, a longer word (`NO_DRIFTING`), or a bare `DRIFT` with no colon
+(`internal/graph/drift_review_test.go:158-164`). A malformed reply fails
+`drift/check`; it gets one fresh retry on `result_mismatch`
+(`graphs/fragments/drift-check.yaml:139`), and then the run halts.
+
+One gap, stated: the engine checks only the token. A `DRIFT:` whose JSON is
+missing or does not parse still passes the check, and the interview and the
+ruling see it as written. This record does not close that gap (§3.5).
+
+**Branch 1: ADR 0045 is accepted and merged.** Use its `pause_when` gate after
+`rule` (ADR 0045 draft §2.1). On a NO_DRIFT path, `rule` replies `NO_DRIFT`, the
+gate does not match and **clears**: a PASS with provenance `cleared`, a
+`gate_cleared` event and a `gate_condition` record whose line is `NO_DRIFT`
+(ADR 0045 draft §2.4). That is the visible record of a clean run.
+
+The nego nodes are **not skipped** under 0045. ADR 0045 says so itself: a
+cleared gate settles as PASS and its dependents still run, and skipping a node
+or a `use:` needs a recorded "did not run" that does not exist (ADR 0045 draft
+§2.8; the lab review of 2026-10-16 calls it out of scope). So in this branch
+`interview`, `rule` and `fix` still answer `NO_DRIFT` / `PASS` at once. Skipping
+them is a later ADR on conditional execution, which should reuse 0045's
+`{ node, result_matches }` shape (ADR 0045 draft §2.8).
+
+**Branch 2: ADR 0045 is not merged.** Keep today's cheap pass-through. Each
+nego prompt answers a NO_DRIFT report with a bare `NO_DRIFT`, and `fix` with
+`PASS` (`graphs/fragments/drift-nego.yaml:68-69`, `:117`, `:172-173`;
+`graphs/drift-review.yaml:43-44`). `fix`'s `verify:` still runs once
+(DESIGN.md:856-861). The clean path is visible only as five PASS rows whose
+artifacts read `NO_DRIFT` / `PASS`.
+
+### 2c. Who approves amend-design
+
+**Recommendation (maintainer decision, 2026-12-29): a person, the captain,
+decides every amend-design ruling. Updating the baseline lock is the same
+person's action.** This answers the issue's "captain vs reviewer" question
+(issue #386, open questions). No model and no reviewer agent approves it.
+
+The lock and the ruling are one decision. Amending the design changes the
+design's sha256, so the baseline fails until the lock is rewritten
+(`scripts/drift-baseline.sh:10-15`). Rewriting the lock is "this text is the
+spec" (`scripts/drift-baseline.sh:22-29`). One person does both.
+
+**With ADR 0045 merged.** A conditional gate after `rule` that pauses only on
+an amend-design ruling, as ADR 0045 draft §2.1 writes it: `rule` admits
+`AMEND_DESIGN:` as a passing verdict, and the gate's `pause_when` matches the
+`AMEND_DESIGN:` headline or any item whose outcome is amend-design. The run
+reads PAUSED and exits 2. The captain amends the design (or not), rewrites the
+lock, and runs `resume --approve` to let `fix` apply the fix-code items, or
+`--reject` to stop. The gate must **not** be listed in `--auto-approve`: that
+sends amend-design to `fix` with no human (ADR 0045 draft §2.5). The gate is
+authored in a hand-written graph by the person who approves it, which ADR 0039
+requires (`docs/adr/0039-a-gate-is-authored-not-attached.md:96-99`).
+
+**Without it.** Today's deliberate failed check at `nego/rule`
+(`graphs/fragments/drift-nego.yaml:25-33`). The run reads FAIL at
+`nego/rule`; the captain opens `failed/nego~rule.out` and sees `AMEND_DESIGN`
+first (`graphs/drift-review.yaml:33-41`). The captain amends the design (or
+does not), rewrites the lock if it changed, and runs again. For `drift-review`
+that is a new run, as its header says (`graphs/drift-review.yaml:35-36`).
+`resume --retry-failed` also works, because it keeps PASS records and re-runs
+only the failed node onward (DESIGN.md:2951-2957). But it re-runs `rule` as a
+fresh session, which may rule differently (ADR 0045 draft §1.3). So after a
+`--retry-failed` the captain reads the new ruling before trusting `fix`'s
+result.
+
+### 2d. Negotiation rounds
+
+**Recommendation (maintainer decision, 2026-12-29): one round by default. One
+interview, one ruling, one fix attempt. Anything still open escalates to the
+person instead of looping.**
+
+This is what the fragment already does. It declares no `feedback:` arc
+(`graphs/fragments/drift-nego.yaml:58-217`). The retries it has are not rounds:
+a retry re-runs one node against the same inputs
+(`docs/adr/0010-a-feedback-edge-is-a-bounded-runtime-rerun-not-a-static-cycle.md:13-20`).
+`interview` retries once on a misplaced token (`drift-nego.yaml:104`), `rule`
+once on a crash (`:153`), and `fix` once on a crash or a failed suite (`:217`).
+
+"Still open" means one of three things, and each already stops the run for a
+person:
+
+- an amend-design ruling (the stop in §2c);
+- `fix` still failing its engine-run baseline or suite after its one retry
+  (halt-on-fail);
+- a fix that leaves a drift item unresolved. Nothing detects this inside the
+  run today; the next drift check would. A second check after `fix` is not
+  proposed here (§3.3).
+
+Why not loop. ADR 0010 requires every feedback loop to declare `max`, with no
+default, because an unbounded loop on a paid runtime must be unrepresentable
+(`docs/adr/0010-a-feedback-edge-is-a-bounded-runtime-rerun-not-a-static-cycle.md:125-128`).
+ADR 0011 made one cycle the default and every extra cycle an explicit opt-in
+(`docs/adr/0011-plan-and-execute-is-a-bounded-cycle-of-whole-runs.md:65-70`).
+ADR 0031 has no unbounded default and says a supervisor may wait and retry but
+never approve (`docs/adr/0031-an-unbounded-loop-is-a-bounded-loop-and-a-clock.md:148-167`,
+`:194-205`). One round with escalation follows all three. It also fits ADR
+0045: a gate may never sit inside a feedback body
+(`docs/adr/0010-a-feedback-edge-is-a-bounded-runtime-rerun-not-a-static-cycle.md:137-140`),
+so a looped negotiation could not hold the amend-design gate anyway.
+
+An author who wants more rounds writes a `feedback:` arc with an explicit
+`max` in their own graph. The shipped fragment stays at one.
+
+### 2e. Where the fragments attach in adr-driven-dev
+
+**Recommendation: a proposal for a later implementation PR. This record does
+not edit `graphs/adr-driven-dev.yaml`.**
+
+Today the graph is `adr → adr-review → adr-apply → impl → localrun → round1 →
+round2 → round3 → finalize` (`graphs/adr-driven-dev.yaml:5-7`), with inputs
+`repo` and `task` only (`:51`). It cites neither fragment.
+
+**Placement.** Cite `drift-check` as `drift` with `depends_on: [localrun]`,
+then `drift-nego` as `nego` with `depends_on: [drift]`, and move `round1` to
+`depends_on: [nego]` (today `[localrun]`, `:273`). That is "after `impl` and
+before the review rounds" (issue #386, Plan step 2). It sits after `localrun`,
+not between `impl` and `localrun`, so the check reads code that already passed
+the end-to-end run; `nego/fix` carries its own `make local` evidence.
+
+**Which design, and which base and head.**
+
+- **Design:** the ADR the run's `adr` node writes. Its path is only in `adr`'s
+  artifact today (`:68-75`, `:88`). That artifact cannot be bound into
+  `baseline_command`: the engine runs that command with `sh -c`, so it is bound
+  from an input or a literal only (`graphs/fragments/drift-nego.yaml:42-45`).
+  So the graph gains an input `design` (*not yet existing* in this graph), and
+  `adr`'s prompt is told to write the ADR at that path.
+- **Base:** an input `base` (*not yet existing* in this graph), the branch the
+  change starts from, e.g. `main`. `round1` already reviews "the WHOLE diff
+  … against the base branch" (`:280-281`). The diff then also holds the ADR's
+  own commits. That is harmless: the check reads the design anyway, and blame
+  points drift at the code commits.
+- **Head:** the literal `HEAD` for `drift`, with `head` appended to its
+  baseline as `drift-review` does (`graphs/drift-review.yaml:102`). At
+  `drift/baseline` the checked-out commit is HEAD by definition.
+
+**Where the requirements list comes from.** An input `requirements`
+(*not yet existing* in this graph). `adr` drafts it beside the ADR, in the
+five-field format. It does not count until a person locks it.
+
+**The lock needs a stop.** The ADR is written inside the run, so no lock can
+exist at launch. Without one the baseline fails with `LOCK <lock> missing`
+(`scripts/drift-baseline.sh:143-146`). So the proposal adds an authored gate
+after `adr-apply` and before `impl` (a *not yet existing* node, e.g.
+`design-lock`). At it the captain reads the ADR and the requirements, writes
+the lock, and approves. This gate always pauses. That is right here: the lock
+is a person's act (§2c), and ADR 0039 allows a gate a person writes into their
+own graph (`docs/adr/0039-a-gate-is-authored-not-attached.md:96-99`). It is a
+clean stop, exit 2 (`docs/adr/0003-gate-is-a-clean-stop-not-a-blocking-wait.md:29`).
+
+The rest of the bindings follow `drift-review`: `verify_command: make local`
+(the graph's convention, `graphs/adr-driven-dev.yaml:278`) and an input
+`baseline` for the baseline command (*not yet existing* in this graph; exists
+in `graphs/drift-review.yaml:90`).
+
+**What happens to the review rounds.** All three stay, unchanged. `round1`'s
+design-fitness question, "does the implementation match the ADR"
+(`graphs/adr-driven-dev.yaml:282-283`), now overlaps with the check. It is kept
+in the first PR, because it also asks whether the ADR "survive[s] contact with
+the real code", which the check does not ask. Dogfooding (issue #386, Plan
+step 3) decides whether to narrow it. The rounds' apply nodes and `finalize`
+can still edit code after the check; that drift is not checked (§3.2).
+
+**What it costs per run**, as counts, not dollars. Today the graph is eleven
+runtime nodes, eleven claude sessions and four `make local` runs
+(`graphs/adr-driven-dev.yaml:22-24`). The proposal adds:
+
+| | added | total |
+| --- | --- | --- |
+| runtime nodes | 5 spliced + 1 gate (`design-lock`) | 17 |
+| claude sessions | 5 (one tiny baseline, check, interview, rule, fix) | 16 |
+| gate pauses | 1, every run | 1 |
+| `make local` runs | 1 (`nego/fix`'s verify) | 5 |
+| baseline script runs | 2 (`drift/baseline`, then ahead of `fix`'s suite) | 2 |
+
+With ADR 0045 merged, one more gate node (the amend-design gate): 18 nodes,
+still 16 sessions. Worst-case retries add up to four sessions (`check`,
+`interview`, `rule`, `fix`, one each). On a clean check, three of the five new
+sessions answer at once (§2b). No cost here was measured.
+
+## 3. Consequences, alternatives, implementation, tests, falsification
+
+### 3.1 Consequences
+
+- `adr-driven-dev` gains a question none of its rounds asks: did the code drift
+  from what was agreed.
+- It also gains a pause on every run (`design-lock`). An operator who runs it
+  unattended now stops once, by design.
+- amend-design always reaches the captain. Without ADR 0045 the stop reads
+  FAIL, and telling it from a real failure needs a look at
+  `failed/nego~rule.out` (`graphs/drift-review.yaml:38-41`).
+- Accept-deviation stays a JSON reason in `rule`'s artifact. Nothing
+  aggregates deviations across runs.
+
+### 3.2 What it does not fix
+
+- No `ledger` measure (§1.1). A requirement read from the run record needs a
+  reader the baseline script does not have.
+- Edits made after `nego` (round applies, `finalize`) are not drift-checked.
+  The lock still protects the design and requirements files only if a later
+  verify re-runs the baseline, and none does.
+- The engine does not validate the `DRIFT:` JSON (§2b).
+
+### 3.3 Alternatives considered
+
+- **Resume the author's session for the interview.** Rejected for now (§2a).
+- **One combined session that checks and negotiates.** Rejected: it hears the
+  reasons before it rules, which is the failure #386 exists to prevent.
+- **A reviewer agent approves amend-design.** Rejected by the maintainer
+  decision of 2026-12-29 (§2c). A design change is the owner's call, and so is
+  the lock.
+- **Several negotiation rounds by default, via `feedback:`.** Rejected (§2d):
+  a gate cannot sit in a feedback body, and a default bound above one is
+  quiet spend.
+- **A second drift check after `fix`.** Not proposed. It doubles the check's
+  cost to catch a fix that missed an item, which a first dogfood has not shown
+  to happen (§3.6).
+- **Attach between `impl` and `localrun`.** Rejected for §2e's reason: check
+  code that already ran end to end.
+- **No `design-lock` gate; let a missing lock fail the baseline, then
+  `--retry-failed`.** Rejected: `impl` would already have built against a
+  design nobody locked.
+
+### 3.4 Implementation outline (not built yet)
+
+Every name below is *not yet existing* at `3b09777`, unless stated.
+
+- `graphs/adr-driven-dev.yaml`: inputs `design`, `base`, `requirements`,
+  `baseline` (*not yet existing* in this graph); a gate `design-lock` after
+  `adr-apply`; `use: drift-check` as `drift` and `use: drift-nego` as `nego`
+  after `localrun`; `round1` depending on `nego`; `adr`'s prompt told to write
+  the ADR and requirements at the input paths; the header's cost line updated.
+  Fragments `drift-check` and `drift-nego` exist and need no change for this.
+- If ADR 0045 is merged: the `pause_when` key (*not yet existing*; `grep` finds
+  no `pause_when` or `PauseWhen` in `internal/` or `cmd/`), the amend-design
+  gate in `graphs/fragments/drift-nego.yaml`, and `rule`'s `result_matches`
+  widened to admit `AMEND_DESIGN:`, all as ADR 0045 draft §2.1 writes them.
+- Documentation that changes with that PR: DESIGN.md's drift section
+  (DESIGN.md:764-869), the `adr-driven-dev` header, and a changelog fragment.
+
+### 3.5 Tests the implementation owes
+
+All on loaded graphs and the fake runner; no real model.
+
+1. `adr-driven-dev` splices `drift/baseline`, `drift/check`,
+   `nego/interview`, `nego/rule`, `nego/fix` after `localrun`, and
+   `round1/review` depends on `nego/fix`.
+2. `design-lock` is a `type: gate` that `impl` depends on, and `impl` no
+   longer depends on `adr-apply` directly.
+3. `drift/baseline`'s verify is bound from inputs only, with `HEAD` appended,
+   and `nego/fix`'s is `<baseline> && make local`, with no artifact in either.
+4. `driftNode` (`internal/graph/drift_review_test.go:15-22`) expects exactly
+   one citer today. It must learn the second, and every pin in that file must
+   hold for both citers.
+5. `adr-driven-dev` lints clean, as `drift-review` does
+   (`internal/graph/drift_review_lint_test.go:16-37`).
+6. The fragments still declare no `feedback:` arc (one round, §2d).
+7. If ADR 0045 lands: a NO_DRIFT ruling clears the amend-design gate and `fix`
+   runs; an amend-design ruling pauses before `fix` (ADR 0045 draft §4.4,
+   tests 1–3, 24).
+
+### 3.6 What would show this decision wrong
+
+- **The interview misstates authors.** If, on dogfood runs, rulings often turn
+  on an interview reason that the author (asked in person) disowns, a fresh
+  session is not enough, and §2a's revisit conditions are worth working on.
+- **Checks find nothing because the checker is too soft, or everything because
+  it is too strict.** If most `DRIFT:` items are ruled accept-deviation, or
+  real drift is found later in review rounds that the check passed, the check
+  prompt or the requirements format is wrong, not this split.
+- **One round is not enough.** If `fix` often leaves fix-code items unresolved
+  (found by the next drift check, or by `round1`), the default should grow,
+  with an explicit `max`, or a second check after `fix` should be added.
+- **The captain becomes a bottleneck.** If amend-design stops pile up
+  unanswered, a delegate rule is needed. That reopens §2c, not the split.
+- **The `design-lock` pause is routinely auto-approved.** Then the lock no
+  longer means a person read the spec, and the gate buys nothing.
+- **Drift lands after the check.** If round applies or `finalize` regularly
+  introduce drift, the check sits in the wrong place, or a later verify must
+  re-run the baseline.
