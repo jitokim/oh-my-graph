@@ -61,6 +61,20 @@ case-sensitive and easy for a planner to avoid, but it is a planning-quality
 guard, not a security boundary: what makes a passing `auto` run mean the tree
 passed is the attached `--verify-cmd`.
 
+Release QA: PASS on bf01cb7 (f598d63 changes only CHANGELOG.md). `make
+local` passed and `version` printed 0.23.0. `make smoke` (run
+20261229-001212.329057814-1) and `make smoke-codex` (run
+20261229-001228.225976908-1, codex-cli 0.171.0) both passed, each in its own
+fresh directory, with `write` verified, `critique` exit-only and no pin
+faults. The Codex line was measured on real Codex in a `workspace-write` node:
+`go vet` and `go test ./internal/runstate` pass with GOCACHE inside the
+workspace (run 20261229-001325.410716300-1); a test that listens on 127.0.0.1
+fails with `socket: operation not permitted` (run
+20261229-001345.557580213-1); the same test as an engine-run `success_check`
+verify passes, verified (run 20261229-001423.918356884-1); `git commit` fails
+with `.git/index.lock: Read-only file system` (run
+20261229-001431.476072113-1).
+
 ### Changed
 
 - **On Codex, the planner leaves server tests to `--verify-cmd`.** The Codex
