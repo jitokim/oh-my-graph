@@ -106,8 +106,16 @@ the **requirements file**. No prompt file is pinned.
 `nego/fix`'s `verify:` re-runs the baseline before the suite:
 `{{ with.baseline_command }} && {{ with.verify_command }}`
 (`graphs/fragments/drift-nego.yaml:216`). A fix that edits the design, the
-requirements or the lock fails there, whatever it replies
-(`graphs/fragments/drift-nego.yaml:155-164`). `drift-review` binds that
+requirements or the lock fails there, whatever it replies, **unless the lock
+is rewritten with the edited files' exact sha256**. The fragment names that
+way past it itself: `fix`'s grant holds no `sha256sum`, "but a Makefile it
+edits could run one" (`graphs/fragments/drift-nego.yaml:160-163`). `fix` holds
+`Edit`, `Write` and `Bash(make *)` (`graphs/fragments/drift-nego.yaml:204`), and
+its prompt tells it to run the verify command itself
+(`graphs/fragments/drift-nego.yaml:182-183`). So `fix` can edit the design and
+the Makefile, run `make` in its own session, and leave a lock that matches
+before the engine's verify reads it. Only the commit left in the history shows
+it. §2c closes this path (*not yet existing*). `drift-review` binds that
 command without `head`, because `fix` commits and moves HEAD
 (`graphs/drift-review.yaml:122-127`).
 
@@ -132,6 +140,17 @@ is justified (`graphs/fragments/drift-check.yaml:38-43`).
 **Where the files differ from the issue.** The issue asks each item to name
 "the node that produced it". The shipped item names the **commit** and its
 subject, not a node (`graphs/fragments/drift-check.yaml:44-48`).
+
+**Where this record departs from the issue, on purpose: unlisted gaps.** The
+2026-10-15 design-input comment says drift-check judges only against the
+requirements list. The check as built, and as this record keeps it, also
+reports a gap no requirement covers, with `req` `"unlisted"`
+(`graphs/fragments/drift-check.yaml:44-46`, `:101-102`). The reason: the list
+is written before the code, so it cannot name the drift nobody foresaw, and
+that is the drift most likely to pass unseen. In `adr-driven-dev` a model
+drafts the list (§2e), so a check bounded by the list would let a model bound
+its own check. The check only reports. Whether an unlisted item matters is
+`rule`'s call, and accept-deviation is there for it.
 
 ### 1.5 The drift-nego nodes
 
@@ -238,9 +257,21 @@ What would have to change to revisit it:
 **Definition (as built, recommended to keep).** The NO_DRIFT verdict is a
 `drift/check` reply whose first characters, after optional whitespace and
 markdown emphasis (`*`, `_`, `` ` ``), are `NO_DRIFT` followed by a word
-boundary. The pattern is `^[*_`\s]*(NO_DRIFT\b|DRIFT[*_`\s]*:)`
-(`graphs/fragments/drift-check.yaml:135`). Text after the token is allowed
-(`internal/graph/drift_review_test.go:148`).
+boundary. The pattern is `` ^[*_`\s]*(NO_DRIFT\b|DRIFT[*_`\s]*:) ``
+(`graphs/fragments/drift-check.yaml:135`). It is anchored at the start of the
+reply only, so **anything may follow the token**
+(`internal/graph/drift_review_test.go:148`), a `DRIFT:` line included.
+
+The risk, stated: a reply of `NO_DRIFT` followed by `DRIFT: [...]` passes as
+NO_DRIFT. The whole reply crosses into `drift-nego` as `check_report`
+(`graphs/drift-review.yaml:118`), and each nego prompt answers "that report is
+NO_DRIFT" with a bare `NO_DRIFT` (`graphs/fragments/drift-nego.yaml:68-69`,
+`:117`). If `rule` reads the first token, it answers `NO_DRIFT`, `fix` answers
+`PASS` (`:172-173`), and the listed items are never ruled. The engine sees only
+PASS rows. The engine check decided in §2c (ii) closes this
+(*not yet existing*): the engine counts DRIFT items over the check's whole
+reply, not its first line, so that reply counts as having DRIFT items, and the
+engine refuses a `NO_DRIFT` ruling from `rule`.
 
 A reply is **malformed** when it starts with any line of preamble, another
 token, a longer word (`NO_DRIFTING`), or a bare `DRIFT` with no colon
@@ -285,16 +316,96 @@ design's sha256, so the baseline fails until the lock is rewritten
 (`scripts/drift-baseline.sh:10-15`). Rewriting the lock is "this text is the
 spec" (`scripts/drift-baseline.sh:22-29`). One person does both.
 
+**Where this record departs from the issue, on purpose: a separate lock
+gate.** The 2026-10-15 design-input comment makes the lock update the same
+gate as amend-design. This record writes the first lock at a gate of its own,
+`design-lock` (§2e, *not yet existing*), held by the same person. At an
+amend-design stop that person rewrites the lock again, before approving. The
+reason: the lock must exist before `impl` runs, or the baseline fails with
+`LOCK <lock> missing` (`scripts/drift-baseline.sh:143-146`). An amend-design
+stop comes only after `rule`, and only on a run that drifted, so it cannot
+write the first lock. The person is the same, so "one person does both"
+still holds.
+
+**Not yet absolute: three paths that pass without a person.** As built, and as
+§2e and ADR 0045 would build it, a design change or a lock update can get past
+the captain in three ways:
+
+- **(i) The Makefile route** (§1.3). `fix` edits the design and a Makefile
+  that rewrites the lock, and runs `make`. The engine-run baseline then
+  passes (`graphs/fragments/drift-nego.yaml:160-163`).
+- **(ii) A ruling that drops the drift.** `rule` answers `NO_DRIFT` to a
+  report that lists DRIFT items, or closes a design-level item as
+  accept-deviation. `rule`'s `result_matches` admits `NO_DRIFT` whatever the
+  report says (`graphs/fragments/drift-nego.yaml:148`). The engine does not
+  compare `rule`'s ruling with `check`'s report today.
+- **(iii) `--auto-approve`.** The flag approves any `type: gate` node it names,
+  and nothing excludes one (`cmd/oh-my-graph/autoapprove.go:46-60`). So it
+  would approve the `design-lock` gate as soon as that gate exists, and once
+  ADR 0045 is in, the amend-design gate as well, with no person in either case
+  (ADR 0045 draft §2.5).
+
+**Maintainer decision, 2026-12-29: all three are closed.** The implementation
+is left to a follow-up issue. Each mechanism below is *not yet existing*:
+
+- **(i) closed by an escalation on `fix`'s diff.** The run escalates to a
+  person, whatever `fix` answers, if `fix`'s diff touches the design, the
+  requirements or the lock file, or makes **any** change to the Makefile, to
+  `scripts/drift-baseline.sh`, or to any other script the verify command calls.
+  Any Makefile target counts, because `fix`'s verify runs `make` and any
+  target could rewrite the lock.
+- **(ii) closed by an engine check of the ruling against the report.** The
+  engine counts DRIFT items over `check`'s **whole** reply, not only its first
+  line. A reply of `NO_DRIFT` followed by `DRIFT: [...]` counts as having
+  DRIFT items (§2b). If there is at least one, the engine refuses `rule`'s
+  `NO_DRIFT`. A design-level item cannot be closed by accept-deviation; it
+  escalates to a person. What marks an item as design-level is for the
+  follow-up to define: no item field says so today
+  (`graphs/fragments/drift-check.yaml:115-121`).
+- **(iii) closed by an exclusion from `--auto-approve`.** The `design-lock` and
+  amend-design gates are excluded from `--auto-approve`.
+
 **With ADR 0045 merged.** A conditional gate after `rule` that pauses only on
 an amend-design ruling, as ADR 0045 draft §2.1 writes it: `rule` admits
 `AMEND_DESIGN:` as a passing verdict, and the gate's `pause_when` matches the
 `AMEND_DESIGN:` headline or any item whose outcome is amend-design. The run
 reads PAUSED and exits 2. The captain amends the design (or not), rewrites the
 lock, and runs `resume --approve` to let `fix` apply the fix-code items, or
-`--reject` to stop. The gate must **not** be listed in `--auto-approve`: that
-sends amend-design to `fix` with no human (ADR 0045 draft §2.5). The gate is
-authored in a hand-written graph by the person who approves it, which ADR 0039
-requires (`docs/adr/0039-a-gate-is-authored-not-attached.md:96-99`).
+`--reject` to stop. The gate must **not** be approvable by `--auto-approve`:
+that sends amend-design to `fix` with no human (ADR 0045 draft §2.5; closed by
+(iii) above).
+
+**Where the amend-design gate lives: inside the shipped `drift-nego`
+fragment**, between `rule` and `fix` (§3.4). It is not added by each citer to
+their own graph. The reasons:
+
+- A citing graph cannot put it there. An authored `depends_on` that reaches
+  inside a splice is refused at load
+  (`internal/graph/fragment.go:746-767`), and `fix`'s `depends_on: [rule]` is
+  the fragment's own (`graphs/fragments/drift-nego.yaml:167`). A gate the
+  citer adds after `nego` would come after `fix`, which is too late.
+- ADR 0010 point 4 allows it. No gate may sit in a feedback body
+  (`docs/adr/0010-a-feedback-edge-is-a-bounded-runtime-rerun-not-a-static-cycle.md:137-140`,
+  enforced at `internal/graph/feedback.go:188-193`). The fragment declares no
+  `feedback:` arc (§2d), so the gate sits in no body. A citer that wraps
+  `nego` in a feedback arc is refused at load, so the gate is never
+  silently re-approved.
+- The `--auto-approve` exclusion of (iii) needs the gate in a known place. The
+  engine has no fragment concept after load
+  (`internal/graph/fragment.go:24-27`), so the exclusion must travel with the
+  gate. In the fragment, one file carries the gate under one fixed id, and
+  every citer gets the same gate. A test can pin it there. A gate in every
+  citer's own graph could carry any id and could be left unmarked.
+
+This stretches ADR 0039's wording, and says so: a gate "may only be written by
+the person who will be asked to approve it, in a graph they can see"
+(`docs/adr/0039-a-gate-is-authored-not-attached.md:96-99`). The fragment's
+author is not always the citer's captain. It keeps 0039's reason, which is
+against trusted code deciding that a run stops "on a graph nobody read"
+(`docs/adr/0039-a-gate-is-authored-not-attached.md:89-90`). The gate is written
+in a file in the repository, which the citer names with `use:` and can read
+before running. Nothing mints it at run time. `design-lock` sits between
+authored nodes, so it stays in `adr-driven-dev`'s own graph (§2e).
 
 **Without it.** Today's deliberate failed check at `nego/rule`
 (`graphs/fragments/drift-nego.yaml:25-33`). The run reads FAIL at
@@ -339,9 +450,9 @@ ADR 0011 made one cycle the default and every extra cycle an explicit opt-in
 ADR 0031 has no unbounded default and says a supervisor may wait and retry but
 never approve (`docs/adr/0031-an-unbounded-loop-is-a-bounded-loop-and-a-clock.md:148-167`,
 `:194-205`). One round with escalation follows all three. It also fits ADR
-0045: a gate may never sit inside a feedback body
+0010's own point 4: a gate may never sit inside a feedback body
 (`docs/adr/0010-a-feedback-edge-is-a-bounded-runtime-rerun-not-a-static-cycle.md:137-140`),
-so a looped negotiation could not hold the amend-design gate anyway.
+so a looped negotiation could not hold the amend-design gate anyway (§2c).
 
 An author who wants more rounds writes a `feedback:` arc with an explicit
 `max` in their own graph. The shipped fragment stays at one.
@@ -456,8 +567,8 @@ sessions answer at once (§2b). No cost here was measured.
   decision of 2026-12-29 (§2c). A design change is the owner's call, and so is
   the lock.
 - **Several negotiation rounds by default, via `feedback:`.** Rejected (§2d):
-  a gate cannot sit in a feedback body, and a default bound above one is
-  quiet spend.
+  a gate cannot sit in a feedback body (ADR 0010 point 4), and a default
+  bound above one is quiet spend.
 - **A second drift check after `fix`.** Not proposed. It doubles the check's
   cost to catch a fix that missed an item, which a first dogfood has not shown
   to happen (§3.6).
@@ -481,6 +592,20 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
   and no `PauseWhen` field or identifier exists in `internal/` or `cmd/`), the amend-design
   gate in `graphs/fragments/drift-nego.yaml`, and `rule`'s `result_matches`
   widened to admit `AMEND_DESIGN:`, all as ADR 0045 draft §2.1 writes them.
+  The gate lives in the fragment, not in a citer's graph (§2c).
+- The three closures the maintainer decided on 2026-12-29 (§2c), each left to
+  a follow-up issue:
+  - (i) an escalation to a person, whatever `fix` answers, when `fix`'s diff
+    touches the design, the requirements or the lock file, or changes the
+    Makefile (any target), `scripts/drift-baseline.sh`, or any other script
+    the verify command calls;
+  - (ii) an engine check that counts DRIFT items over `check`'s whole reply
+    and refuses `rule`'s `NO_DRIFT` when there is at least one, and that
+    escalates a design-level item `rule` closed as accept-deviation, with
+    the follow-up defining what marks an item design-level;
+  - (iii) an exclusion of the `design-lock` and amend-design gates from
+    `--auto-approve` (today `cmd/oh-my-graph/autoapprove.go:46-60` accepts any
+    gate).
 - Documentation that changes with that PR: DESIGN.md's drift section
   (DESIGN.md:764-869), the `adr-driven-dev` header, and a changelog fragment.
 
@@ -504,6 +629,19 @@ All on loaded graphs and the fake runner; no real model.
 7. If ADR 0045 lands: a NO_DRIFT ruling clears the amend-design gate and `fix`
    runs; an amend-design ruling pauses before `fix` (ADR 0045 draft §4.4,
    tests 1–3, 24).
+8. Closure (i): with `fix` on the fake runner, a diff that touches the design,
+   the requirements or the lock, or that changes the Makefile (one case for a
+   target other than the verify target), `scripts/drift-baseline.sh` or a
+   script the verify command calls, escalates to a person even when `fix`
+   answers `PASS` and the verify passes. A diff that touches none of them
+   does not.
+9. Closure (ii): a `check` reply of `NO_DRIFT` followed by `DRIFT:` and one
+   item, and a plain `DRIFT:` reply, each make the engine refuse `rule`'s
+   `NO_DRIFT`. A bare `NO_DRIFT` reply lets it pass. A design-level item ruled
+   accept-deviation escalates to a person.
+10. Closure (iii): `--auto-approve design-lock` and `--auto-approve` naming the
+    amend-design gate are each refused at load, and another gate in the same
+    graph is still approved.
 
 ### 3.6 What would show this decision wrong
 
