@@ -328,9 +328,9 @@ stop comes only after `rule`, and only on a run that drifted, so it cannot
 write the first lock. The person is the same, so "one person does both"
 still holds.
 
-**Not yet absolute: three paths that pass without a person.** As built, and as
+**Not yet absolute: four paths that pass without a person.** As built, and as
 §2e and ADR 0045 would build it, a design change or a lock update can get past
-the captain in three ways:
+the captain in four ways:
 
 - **(i) The Makefile route** (§1.3). `fix` edits the design and a Makefile
   that rewrites the lock, and runs `make`. The engine-run baseline then
@@ -345,8 +345,14 @@ the captain in three ways:
   would approve the `design-lock` gate as soon as that gate exists, and once
   ADR 0045 is in, the amend-design gate as well, with no person in either case
   (ADR 0045 draft §2.5).
+- **(iv) A ruling that leaves items out.** `rule` answers `RESOLVED:` with an
+  array that omits some or all of the report's items, `RESOLVED: []`
+  included. `rule`'s `result_matches` admits it
+  (`graphs/fragments/drift-nego.yaml:148`), `fix` then has no fix-code item and
+  answers `PASS` (`graphs/fragments/drift-nego.yaml:172-173`), and the omitted
+  items are never ruled and reach no person.
 
-**Maintainer decision, 2026-12-29: all three are closed.** The implementation
+**Maintainer decision, 2026-12-29: all four are closed.** The implementation
 is left to a follow-up issue. Each mechanism below is *not yet existing*:
 
 - **(i) closed by an escalation on `fix`'s diff.** The run escalates to a
@@ -365,17 +371,13 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   (`graphs/fragments/drift-check.yaml:115-121`).
 - **(iii) closed by an exclusion from `--auto-approve`.** The `design-lock` and
   amend-design gates are excluded from `--auto-approve`.
-
-**Still open: a fourth path, a ruling that leaves items out.** The (ii)
-closure refuses only `NO_DRIFT` and a design-level accept-deviation. It does
-not catch a `RESOLVED:` reply whose array omits some or all of the report's
-items, `RESOLVED: []` included: `rule`'s `result_matches` admits it
-(`graphs/fragments/drift-nego.yaml:148`), `fix` then has no fix-code item and
-answers `PASS` (`graphs/fragments/drift-nego.yaml:172-173`), and the omitted
-items are never ruled and reach no person. The 2026-12-29 decision does not
-cover it, so this ADR does not claim it closed. The natural closure, an
-engine check that every DRIFT item id in `check`'s report appears in `rule`'s
-array, is left to the same follow-up issue to decide.
+- **(iv) closed by an engine check of the ruling's ids against the report.**
+  Every DRIFT item id in `check`'s report must appear **exactly once** in
+  `rule`'s ruling array, whatever its outcome (fix-code, amend-design,
+  accept-deviation). The engine counts the ids over `check`'s **whole** reply,
+  as for closure (ii). If an id is missing, appears more than once, or is an id
+  `check` did not report, the engine refuses the ruling. So `RESOLVED: []`
+  against a report with items is refused.
 
 **With ADR 0045 merged.** A conditional gate after `rule` that pauses only on
 an amend-design ruling, as ADR 0045 draft §2.1 writes it: `rule` admits
@@ -605,7 +607,7 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
   gate in `graphs/fragments/drift-nego.yaml`, and `rule`'s `result_matches`
   widened to admit `AMEND_DESIGN:`, all as ADR 0045 draft §2.1 writes them.
   The gate lives in the fragment, not in a citer's graph (§2c).
-- The three closures the maintainer decided on 2026-12-29 (§2c), each left to
+- The four closures the maintainer decided on 2026-12-29 (§2c), each left to
   a follow-up issue:
   - (i) an escalation to a person, whatever `fix` answers, when `fix`'s diff
     touches the design, the requirements or the lock file, or changes the
@@ -617,10 +619,13 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
     the follow-up defining what marks an item design-level;
   - (iii) an exclusion of the `design-lock` and amend-design gates from
     `--auto-approve` (today `cmd/oh-my-graph/autoapprove.go:46-60` accepts any
-    gate).
-- Not decided, for the same follow-up to settle: whether the engine also
-  refuses a `rule` array that omits a DRIFT item id from `check`'s report
-  (the fourth path, §2c). No test below is owed for it until it is decided.
+    gate);
+  - (iv) an engine check, function `checkRulingIDs` in a new file
+    `internal/coordinator/driftruling.go` (both *not yet existing*; the
+    outline names no file for (ii)'s count, so (iv) and (ii) share this one),
+    that counts DRIFT item ids over `check`'s whole reply as (ii) does and
+    refuses `rule`'s ruling unless each id appears in its array exactly once
+    and the array holds no id `check` did not report.
 - Documentation that changes with that PR: DESIGN.md's drift section
   (DESIGN.md:764-869), the `adr-driven-dev` header, and a changelog fragment.
 
@@ -654,10 +659,15 @@ All on loaded graphs and the fake runner; no real model.
    item, and a plain `DRIFT:` reply, each make the engine refuse `rule`'s
    `NO_DRIFT`. A bare `NO_DRIFT` reply lets it pass. A design-level item ruled
    accept-deviation escalates to a person. A `RESOLVED:` array that omits
-   items is the fourth path (§2c), not decided, and not covered here.
+   items is closure (iv), test 11.
 10. Closure (iii): `--auto-approve design-lock` and `--auto-approve` naming the
     amend-design gate are each refused at load, and another gate in the same
     graph is still approved.
+11. Closure (iv): against a `check` report with items `D1` and `D2`, the
+    engine refuses each of these rulings from `rule`: an array that omits
+    `D2`; `RESOLVED: []`; an array that lists `D1` twice; and an array that
+    adds `D3`, an id `check` did not report. An array that names `D1` and
+    `D2` once each, with any outcomes, is accepted.
 
 ### 3.6 What would show this decision wrong
 
