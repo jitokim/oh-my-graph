@@ -106,7 +106,8 @@ the **requirements file**. No prompt file is pinned.
 `nego/fix`'s `verify:` re-runs the baseline before the suite:
 `{{ with.baseline_command }} && {{ with.verify_command }}`
 (`graphs/fragments/drift-nego.yaml:216`). A fix that edits the design, the
-requirements or the lock fails there, whatever it replies, **unless the lock
+requirements or the lock fails there, whatever it replies
+(`graphs/fragments/drift-nego.yaml:155-160`), **unless the lock
 is rewritten with the edited files' exact sha256**. The fragment names that
 way past it itself: `fix`'s grant holds no `sha256sum`, "but a Makefile it
 edits could run one" (`graphs/fragments/drift-nego.yaml:160-163`). `fix` holds
@@ -334,7 +335,7 @@ the captain in three ways:
 - **(i) The Makefile route** (§1.3). `fix` edits the design and a Makefile
   that rewrites the lock, and runs `make`. The engine-run baseline then
   passes (`graphs/fragments/drift-nego.yaml:160-163`).
-- **(ii) A ruling that drops the drift.** `rule` answers `NO_DRIFT` to a
+- **(ii) A ruling that dismisses the drift.** `rule` answers `NO_DRIFT` to a
   report that lists DRIFT items, or closes a design-level item as
   accept-deviation. `rule`'s `result_matches` admits `NO_DRIFT` whatever the
   report says (`graphs/fragments/drift-nego.yaml:148`). The engine does not
@@ -364,6 +365,17 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   (`graphs/fragments/drift-check.yaml:115-121`).
 - **(iii) closed by an exclusion from `--auto-approve`.** The `design-lock` and
   amend-design gates are excluded from `--auto-approve`.
+
+**Still open: a fourth path, a ruling that leaves items out.** The (ii)
+closure refuses only `NO_DRIFT` and a design-level accept-deviation. It does
+not catch a `RESOLVED:` reply whose array omits some or all of the report's
+items, `RESOLVED: []` included: `rule`'s `result_matches` admits it
+(`graphs/fragments/drift-nego.yaml:148`), `fix` then has no fix-code item and
+answers `PASS` (`graphs/fragments/drift-nego.yaml:172-173`), and the omitted
+items are never ruled and reach no person. The 2026-12-29 decision does not
+cover it, so this ADR does not claim it closed. The natural closure, an
+engine check that every DRIFT item id in `check`'s report appears in `rule`'s
+array, is left to the same follow-up issue to decide.
 
 **With ADR 0045 merged.** A conditional gate after `rule` that pauses only on
 an amend-design ruling, as ADR 0045 draft §2.1 writes it: `rule` admits
@@ -606,6 +618,9 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
   - (iii) an exclusion of the `design-lock` and amend-design gates from
     `--auto-approve` (today `cmd/oh-my-graph/autoapprove.go:46-60` accepts any
     gate).
+- Not decided, for the same follow-up to settle: whether the engine also
+  refuses a `rule` array that omits a DRIFT item id from `check`'s report
+  (the fourth path, §2c). No test below is owed for it until it is decided.
 - Documentation that changes with that PR: DESIGN.md's drift section
   (DESIGN.md:764-869), the `adr-driven-dev` header, and a changelog fragment.
 
@@ -638,7 +653,8 @@ All on loaded graphs and the fake runner; no real model.
 9. Closure (ii): a `check` reply of `NO_DRIFT` followed by `DRIFT:` and one
    item, and a plain `DRIFT:` reply, each make the engine refuse `rule`'s
    `NO_DRIFT`. A bare `NO_DRIFT` reply lets it pass. A design-level item ruled
-   accept-deviation escalates to a person.
+   accept-deviation escalates to a person. A `RESOLVED:` array that omits
+   items is the fourth path (§2c), not decided, and not covered here.
 10. Closure (iii): `--auto-approve design-lock` and `--auto-approve` naming the
     amend-design gate are each refused at load, and another gate in the same
     graph is still approved.
@@ -657,8 +673,9 @@ All on loaded graphs and the fake runner; no real model.
   with an explicit `max`, or a second check after `fix` should be added.
 - **The captain becomes a bottleneck.** If amend-design stops pile up
   unanswered, a delegate rule is needed. That reopens §2c, not the split.
-- **The `design-lock` pause is routinely auto-approved.** Then the lock no
-  longer means a person read the spec, and the gate buys nothing.
+- **The `design-lock` pause is routinely rubber-stamped.** If the person
+  approves without reading the design, the lock no longer means a person read
+  the spec, and the gate buys nothing.
 - **Drift lands after the check.** If round applies or `finalize` regularly
   introduce drift, the check sits in the wrong place, or a later verify must
   re-run the baseline.
