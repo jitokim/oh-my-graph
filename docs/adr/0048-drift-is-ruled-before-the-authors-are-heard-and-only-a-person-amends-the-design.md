@@ -2,7 +2,8 @@
 
 **Decision needed:** the captain accepts or rejects each of the five
 recommendations in §2 (a–e) on its own. Two of them (c, d) record maintainer
-decisions taken on 2026-12-29; the other three are open.
+decisions taken on 2026-12-29; the other three are open. One gap under the
+2026-12-29 decision is also left for the maintainer (§2c (iv), §3.2).
 
 **Status:** Proposed.
 
@@ -348,11 +349,12 @@ the captain in four ways:
 - **(iv) A ruling that leaves items out.** `rule` answers `RESOLVED:` with an
   array that omits some or all of the report's items, `RESOLVED: []`
   included. `rule`'s `result_matches` admits it
-  (`graphs/fragments/drift-nego.yaml:148`), `fix` then has no fix-code item and
-  answers `PASS` (`graphs/fragments/drift-nego.yaml:172-173`), and the omitted
-  items are never ruled and reach no person.
+  (`graphs/fragments/drift-nego.yaml:148`), and if no fix-code item is left,
+  `fix` answers `PASS` (`graphs/fragments/drift-nego.yaml:172-173`); either way
+  the omitted items are never ruled and reach no person.
 
-**Maintainer decision, 2026-12-29: all four are closed.** The implementation
+**Maintainer decision, 2026-12-29: all four are closed**, with one gap left
+under (iv) for the maintainer. The implementation
 is left to a follow-up issue. Each mechanism below is *not yet existing*:
 
 - **(i) closed by an escalation on `fix`'s diff.** The run escalates to a
@@ -377,7 +379,13 @@ is left to a follow-up issue. Each mechanism below is *not yet existing*:
   accept-deviation). The engine counts the ids over `check`'s **whole** reply,
   as for closure (ii). If an id is missing, appears more than once, or is an id
   `check` did not report, the engine refuses the ruling. So `RESOLVED: []`
-  against a report with items is refused.
+  against a report with items is refused. One gap is left, and the decision
+  does not cover it: a `DRIFT:` reply whose JSON is missing or does not parse
+  still passes `drift/check` (§2b), and the engine counts no id in it. Against
+  that reply `RESOLVED: []` names every counted id exactly once and passes,
+  and closure (ii) refuses only `NO_DRIFT`. The listed items are then never
+  ruled and reach no person. Whether the engine refuses or escalates a
+  `DRIFT:` reply with no countable id is for the maintainer to decide (§3.2).
 
 **With ADR 0045 merged.** A conditional gate after `rule` that pauses only on
 an amend-design ruling, as ADR 0045 draft §2.1 writes it: `rule` admits
@@ -570,7 +578,10 @@ sessions answer at once (§2b). No cost here was measured.
 - Edits made after `nego` (round applies, `finalize`) are not drift-checked.
   The lock still protects the design and requirements files only if a later
   verify re-runs the baseline, and none does.
-- The engine does not validate the `DRIFT:` JSON (§2b).
+- The engine does not validate the `DRIFT:` JSON (§2b). So closure (iv) does
+  not reach a `DRIFT:` reply with no countable id: `RESOLVED: []` passes
+  against it, and its items reach no person (§2c). Refusing or escalating that
+  reply is left for the maintainer to decide.
 
 ### 3.3 Alternatives considered
 
@@ -616,13 +627,15 @@ Every name below is *not yet existing* at `3b09777`, unless stated.
   - (ii) an engine check that counts DRIFT items over `check`'s whole reply
     and refuses `rule`'s `NO_DRIFT` when there is at least one, and that
     escalates a design-level item `rule` closed as accept-deviation, with
-    the follow-up defining what marks an item design-level;
+    the follow-up defining what marks an item design-level (its count may
+    live in the file named under (iv));
   - (iii) an exclusion of the `design-lock` and amend-design gates from
     `--auto-approve` (today `cmd/oh-my-graph/autoapprove.go:46-60` accepts any
     gate);
   - (iv) an engine check, function `checkRulingIDs` in a new file
     `internal/coordinator/driftruling.go` (both *not yet existing*; the
-    outline names no file for (ii)'s count, so (iv) and (ii) share this one),
+    outline names no other file for (ii)'s count, so (ii)'s count may live
+    here too),
     that counts DRIFT item ids over `check`'s whole reply as (ii) does and
     refuses `rule`'s ruling unless each id appears in its array exactly once
     and the array holds no id `check` did not report.
@@ -667,7 +680,7 @@ All on loaded graphs and the fake runner; no real model.
     engine refuses each of these rulings from `rule`: an array that omits
     `D2`; `RESOLVED: []`; an array that lists `D1` twice; and an array that
     adds `D3`, an id `check` did not report. An array that names `D1` and
-    `D2` once each, with any outcomes, is accepted.
+    `D2` once each, with any outcomes, passes the id check.
 
 ### 3.6 What would show this decision wrong
 
