@@ -17,6 +17,127 @@ pull requests never edit a common file
 ([ADR 0042](docs/adr/0042-a-changelog-entry-is-a-file-the-pr-owns.md)). What
 has landed since the last release is the list of files in that directory.
 
+## [v0.23.0] - 2026-12-29
+
+**A small release about trusting a check's verdict.** An `auto` plan can no
+longer ship a check node whose prompt asks for PASS or FAIL while nothing
+reads the reply: such a node used to exit 0 on FAIL and be recorded as a PASS,
+and plan validation now refuses it and sends it back to the planner
+([#470](https://github.com/jitokim/oh-my-graph/issues/470)). A planned sink
+whose reply misses `result_matches` now still runs and records the run's
+`--verify-cmd`, so the goal assessor can tell a broken tree from a picky check
+node; the node's verdict does not change
+([#468](https://github.com/jitokim/oh-my-graph/issues/468)). On Codex, the
+planner now leaves tests that start a local server to `--verify-cmd`, since
+the sandbox denies loopback binds
+([#316](https://github.com/jitokim/oh-my-graph/issues/316)).
+
+**Open follow-ups.**
+[#365](https://github.com/jitokim/oh-my-graph/issues/365): scoping a planned
+node's `Edit`/`Write` to the run's working tree; its ADR is being revised
+against the measured permission-mode behaviour.
+[#438](https://github.com/jitokim/oh-my-graph/issues/438) and
+[#449](https://github.com/jitokim/oh-my-graph/issues/449) still await the
+maintainer's decision, as in v0.22.0.
+[#457](https://github.com/jitokim/oh-my-graph/issues/457) is closed: its
+remaining items shipped, and making `.git` writable for Codex nodes is out of
+scope, since Codex keeps it read-only on purpose.
+
+This release's rotating meta-review took **security** as its subject.
+Meta-review (security): we asked whether #468's new path, running
+`--verify-cmd` for a planned sink whose reply missed `result_matches`, widens
+what an LLM-planned node can make the host run or influence. We checked 12
+claims: that the nodes this applies to are only engine-attached `--verify-cmd`
+sinks on both the fresh and the `resume` leg, a tampered `state.json`
+included; that the #363 script-digest pin is checked before the script runs
+on the new path; and that the recorded output reaches the retry, feedback and
+assessor prompts only through the existing nonce-fenced channels, where a
+`goal_met` verdict cannot override a failed run. 11 held as stated. One holds
+for safety but is less visible: on the new path a changed-script refusal is
+kept only in the node's verification record, while the node's failure reason
+shows the `result_matches` miss. The changed script still never runs and the
+sink still fails; no test covers this case yet. #470's PASS/FAIL detector is
+case-sensitive and easy for a planner to avoid, but it is a planning-quality
+guard, not a security boundary: what makes a passing `auto` run mean the tree
+passed is the attached `--verify-cmd`.
+
+Release QA: PASS on bf01cb7 (f598d63 changes only CHANGELOG.md). `make
+local` passed and `version` printed 0.23.0. `make smoke` (run
+20261229-001212.329057814-1) and `make smoke-codex` (run
+20261229-001228.225976908-1, codex-cli 0.171.0) both passed, each in its own
+fresh directory, with `write` verified, `critique` exit-only and no pin
+faults. The Codex line was measured on real Codex in a `workspace-write` node:
+`go vet` and `go test ./internal/runstate` pass with GOCACHE inside the
+workspace (run 20261229-001325.410716300-1); a test that listens on 127.0.0.1
+fails with `socket: operation not permitted` (run
+20261229-001345.557580213-1); the same test as an engine-run `success_check`
+verify passes, verified (run 20261229-001423.918356884-1); `git commit` fails
+with `.git/index.lock: Read-only file system` (run
+20261229-001431.476072113-1).
+
+### Changed
+
+- **On Codex, the planner leaves server tests to `--verify-cmd`.** The Codex
+  `workspace-write` sandbox denies every socket, loopback binds included, so a
+  planned node that runs a test starting a local server (`go test
+  ./internal/serve`, for one) replied FAIL on the environment while the
+  run's `--verify-cmd`, run on the host, passed. Under `--runtime codex` the
+  planner prompt now gains a second paragraph, right after the no-commit one,
+  in every cycle, repair and continuation. With a `--verify-cmd`, server tests
+  go there, since the engine runs it outside the sandbox at the sinks, and no
+  node runs them or a whole suite that contains them; no node runs a
+  done-list command that runs them either, the final check node included.
+  Such a command is left to the verify command, the one exception to the
+  done-list rule: the final check does not FAIL for it, and the engine's
+  `--verify-cmd` run at the sinks is its build evidence. Without a
+  `--verify-cmd`, such a done-list command makes the final check node reply
+  FAIL with the `UNRUNNABLE: <command>` line, which stops the goal loop, and
+  the reply tells you to re-run with `--verify-cmd`. Nothing validates this. A Claude run's planner prompt is
+  unchanged, and the sandbox limitation itself is unchanged.
+  (Refs [#316](https://github.com/jitokim/oh-my-graph/issues/316))
+
+### Fixed
+
+- **An `auto` sink that misses `result_matches` still records its
+  `--verify-cmd` build result.** Before, the engine checked the cheap
+  predicates first, so a planned sink whose check node replied FINDINGS never
+  ran the user's build command. `state.json` then had no build evidence, and
+  the goal assessor could not tell a broken tree from a picky check node. Both
+  legs of an `auto` run (fresh and `resume`) now pass the sinks that got
+  `--verify-cmd` into the new `schedule.Options.VerifyOnResultMismatchNodes`.
+  For those nodes the command runs when the reply did not match, and its
+  record lands in the node's `verification` field. The verdict does not
+  change: the node still FAILs on `result_matches`, with the same retry cause,
+  feedback and judgment handling. A passing build never turns it into a PASS,
+  and a failing or broken one never replaces the cause. An invalid pattern, an
+  `exit_zero` or a `result_min_bytes` failure still skips the verify. It is
+  not engine-wide on purpose: hand-written graphs rely on `result_matches`
+  gating verify, because their verify commands have side effects.
+  `graphs/gated-dev.yaml`'s review verify writes the approval ref
+  `refs/omg-approved/...` and must never run for a FINDINGS review,
+  `graphs/self-dev.yaml`'s `review-verdict` relies on a FINDINGS reply never
+  reaching verify, and merge-shepherd's verifies act too. A `--verify-cmd` is
+  the user's own build command, attached by trusted code, and has no such
+  role. A `run` of a hand-written graph is unchanged.
+  ([#468](https://github.com/jitokim/oh-my-graph/issues/468))
+- **An `auto` plan can no longer ship a PASS/FAIL check node that nothing
+  reads.** The planner could write a node whose prompt says to reply PASS or
+  FAIL but whose `success_check` had no `result_matches`. When that node
+  replied FAIL, it still exited 0, so the engine recorded PASS. The planner
+  prompt already asked for a whole-reply pin, but no code enforced it. Plan
+  validation now refuses a planned node whose prompt names both bare words
+  `PASS` and `FAIL` when it declares no `result_matches` (a missing
+  `success_check` counts). The refusal goes back to the planner in the existing
+  single repair round, asking for `"exit_zero": true` beside the whole-reply
+  pin, or a prefix verdict for a node that must keep a report. A node that
+  already declares `result_matches`, a node citing a shipped reusable shape
+  (every shipped one already carries its pin), and a hand-written graph under
+  `run` are unchanged. A user's own fragment under `<graph dir>/fragments/`
+  whose node asks for PASS/FAIL without `result_matches` is now skipped from
+  the reuse catalog with reason `planner-refused field`, the same skip any
+  planner-refused field already gets.
+  ([#470](https://github.com/jitokim/oh-my-graph/issues/470))
+
 ## [v0.22.0] - 2026-12-18
 
 **A small release.** A Codex `workspace-write` node can now run Go builds and
@@ -6547,7 +6668,8 @@ Initial MVP: a graph-native orchestrator that runs each DAG node as a real
   permanently — it would make an `auto` run depend on files the user forgot
   they had.
 
-[Unreleased]: https://github.com/jitokim/oh-my-graph/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/jitokim/oh-my-graph/compare/v0.23.0...HEAD
+[v0.23.0]: https://github.com/jitokim/oh-my-graph/compare/v0.22.0...v0.23.0
 [v0.22.0]: https://github.com/jitokim/oh-my-graph/compare/v0.21.0...v0.22.0
 [v0.21.0]: https://github.com/jitokim/oh-my-graph/compare/v0.20.0...v0.21.0
 [v0.20.0]: https://github.com/jitokim/oh-my-graph/compare/v0.19.0...v0.20.0
