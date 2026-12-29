@@ -126,9 +126,9 @@ and F4 measured that for a path deny under `auto`.
 pre-approved, not what is possible. Measured at claude 2.1.295 (§5.5): the
 classifier let out-of-scope writes through in October (F1 3/3, F3 Write 1/1)
 and in both 2026-11-13 rounds (relative, absolute and new-file writes all
-landed outside). The one refusal under `auto` was an edit through a symlink
-pointing outside (2026-11-13 case D, and 2026-12-29 S6). So the classifier is
-not a pure allow, but it is not a path limit either.
+landed outside). The one refusal under `auto` without a deny rule was an edit
+through a symlink pointing outside (2026-11-13 case D, and 2026-12-29 S6). So
+the classifier is not a pure allow, but it is not a path limit either.
 
 A planned node may also set `acceptEdits`, because only `bypassPermissions` is
 refused (`coordinator.go:1280-1283`). Under `acceptEdits` the out-of-scope
@@ -325,11 +325,12 @@ the mode change, and §4 recommends shipping it first.
 - **When a runtime cannot enforce it.** Claude fails closed: a write-holding
   planned node runs under the chosen non-`auto` mode, and if that mode cannot
   be applied (or a re-measurement shows it no longer limits), the run refuses
-  to start. A does not ship with a scope that only looks enforced. The planner
-  also refuses when the invocation directory lies inside `<omg home>`, because
-  the deny would cover the tree. Codex cannot be narrowed to A's scope
-  without an unmeasured config change, so it does not pretend: the plan
-  screen states its real scope, `/tmp` included (§4 item 5).
+  to start. A does not ship with a scope that only looks enforced. The run
+  also refuses to start when the invocation directory lies inside
+  `<omg home>`, because the deny would cover the tree. Codex cannot be
+  narrowed to A's scope without an unmeasured config change, so it does not
+  pretend: the plan screen states its real scope, `/tmp` included (§4 item
+  5).
 
 ### Option B — unscoped, warned and reported
 
@@ -413,7 +414,7 @@ reject.
 1. **Permission mode for write-holding planned nodes: `acceptEdits`, with
    `dontAsk` as the stricter fallback. Read-only planned nodes keep `auto`.**
    Under `auto` a scoped allow is not a limit: out-of-scope writes landed in
-   F1 (3/3), F3 Write (1/1), 2026-11-13 Step 0 (cases A, B, C, F) and the
+   F1 (3/3), F3 Write (1/1), 2026-11-13 Step 0 (cases B, C and F) and the
    2026-11-13 re-measurement (3/3). Under `acceptEdits` every out-of-scope
    write was denied: F1 3/3, F3 Write 1/1, F3 Edit with Read granted 1/1
    (2026-12-29). `acceptEdits` also denied an unallowed Bash call cleanly,
