@@ -36,10 +36,12 @@ the sandbox denies loopback binds
 [#365](https://github.com/jitokim/oh-my-graph/issues/365): scoping a planned
 node's `Edit`/`Write` to the run's working tree; its ADR is being revised
 against the measured permission-mode behaviour.
-[#457](https://github.com/jitokim/oh-my-graph/issues/457),
 [#438](https://github.com/jitokim/oh-my-graph/issues/438) and
 [#449](https://github.com/jitokim/oh-my-graph/issues/449) still await the
 maintainer's decision, as in v0.22.0.
+[#457](https://github.com/jitokim/oh-my-graph/issues/457) is closed: its
+remaining items shipped, and making `.git` writable for Codex nodes is out of
+scope, since Codex keeps it read-only on purpose.
 
 This release's rotating meta-review took **security** as its subject.
 Meta-review (security): we asked whether #468's new path, running
