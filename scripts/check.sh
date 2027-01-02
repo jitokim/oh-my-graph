@@ -117,33 +117,35 @@ record_dir_path() {
 	printf '%s/oh-my-graph-check\n' "$common"
 }
 
+# git_silent runs git in $root and succeeds only if it exits 0 and prints nothing
+# at all. stderr counts: a directory git cannot open is only a warning there,
+# with exit 0 and nothing listed. The -c options undo configuration that makes
+# git overlook a change.
+git_silent() {
+	listing=$(git -C "$root" -c core.fsmonitor=false -c core.untrackedCache=false \
+		-c core.fileMode=true -c core.symlinks=true -c core.ignoreCase=false \
+		-c core.trustctime=true -c core.checkStat=default "$@" 2>&1) && [ -z "$listing" ]
+}
+
 # tree_clean succeeds only when git shows no staged, unstaged or untracked
 # change, whatever the configuration and index flags say. Each git command's
 # exit status is read on its own, because a pipeline would hide it.
 tree_clean() {
-	# The -c options undo configuration that makes git status overlook a change.
-	listing=$(git -C "$root" -c core.fsmonitor=false -c core.untrackedCache=false \
-		-c core.fileMode=true -c core.symlinks=true -c core.ignoreCase=false \
-		-c core.trustctime=true -c core.checkStat=default \
-		status --porcelain --untracked-files=all --ignore-submodules=none 2>/dev/null) || return 1
-	[ -z "$listing" ] || return 1
+	git_silent status --porcelain --untracked-files=all --ignore-submodules=none || return 1
 
 	# Only the repository's own .gitignore files may hide an untracked file:
 	# not core.excludesFile, not .git/info/exclude.
-	listing=$(git -C "$root" -c core.fsmonitor=false -c core.untrackedCache=false -c core.ignoreCase=false \
-		ls-files --others --exclude-per-directory=.gitignore 2>/dev/null) || return 1
-	[ -z "$listing" ] || return 1
+	git_silent ls-files --others --exclude-per-directory=.gitignore || return 1
 
 	# An untracked .gitignore holding `*` hides itself and its whole directory
 	# from both listings above, so look for one with no exclusions at all.
-	listing=$(git -C "$root" --glob-pathspecs -c core.fsmonitor=false -c core.untrackedCache=false \
-		ls-files --others -- '**/.gitignore' 2>/dev/null) || return 1
-	[ -z "$listing" ] || return 1
+	git_silent --glob-pathspecs ls-files --others -- '**/.gitignore' || return 1
 
-	# `H` is a plain tracked file. Every other tag is doubt: lowercase is
-	# assume-unchanged, `S` or `s` is skip-worktree, and git status does not
-	# look at either. grep must exit exactly 1 (no such line); 2 is an error.
-	listing=$(git -C "$root" ls-files -v 2>/dev/null) || return 1
+	# `H` is a plain tracked file. Every other line is doubt: a lowercase tag is
+	# assume-unchanged, `S` or `s` is skip-worktree, and git status does not look
+	# at either; a warning is doubt too. grep must exit exactly 1 (no such line);
+	# 2 is an error.
+	listing=$(git -C "$root" ls-files -v 2>&1) || return 1
 	printf '%s\n' "$listing" | LC_ALL=C grep -v '^H ' >/dev/null 2>&1
 	[ "$?" -eq 1 ]
 }
@@ -188,7 +190,8 @@ write_record() {
 }
 
 # drop_record removes the record of commit $1, whatever key it holds. If the
-# directory refuses the removal, emptying the file retires it as well.
+# directory refuses the removal, emptying the file retires it as well. If that
+# is refused too, the record stays: it must not change how the hook ends.
 drop_record() {
 	{
 		[ -n "$record_dir" ] && [ -n "$1" ] && [ -f "$record_dir/$1" ] || return 0

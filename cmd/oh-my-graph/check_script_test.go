@@ -29,6 +29,7 @@ const lockedFile = "x_acceptance_test.go"
 //	go-env      what the fake `go env` prints
 //	go-fail     while present, the `go` subcommand it names exits 127
 //	git-fail    while present, a git command line containing its text exits 1
+//	git-race    while present, a script run just before the hook's strict git status
 type checkHook struct {
 	*scriptRepo
 	ctl     string
@@ -68,6 +69,9 @@ esac
 	h.executable("git", `if [ -f '`+h.ctl+`/git-fail' ]; then
 	case "$*" in *"$(cat '`+h.ctl+`/git-fail')"*) exit 1 ;; esac
 fi
+if [ -f '`+h.ctl+`/git-race' ]; then
+	case "$*" in *--untracked-files=all*) . '`+h.ctl+`/git-race' ;; esac
+fi
 exec '`+realGit+`' "$@"
 `)
 	h.command = "sh '" + filepath.Join(h.ctl, "check") + "'"
@@ -105,6 +109,39 @@ func (h *checkHook) remove(rel string) {
 	h.t.Helper()
 	if err := os.Remove(filepath.Join(h.dir, rel)); err != nil {
 		h.t.Fatal(err)
+	}
+}
+
+// chmod changes the mode of path until the test ends. It skips the test for root,
+// whom a missing permission does not stop.
+func (h *checkHook) chmod(path string, mode os.FileMode) {
+	h.t.Helper()
+	if os.Geteuid() == 0 {
+		h.t.Skip("root ignores file permissions")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() {
+		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
+			h.t.Errorf("restore the mode of %s: %v", path, err)
+		}
+	})
+}
+
+// makeUnreadableDir adds an untracked file in a directory git cannot open, and
+// proves the premise: git status exits 0 with nothing on stdout.
+func (h *checkHook) makeUnreadableDir() {
+	h.t.Helper()
+	h.write("sec/new.go", "package sec\n")
+	h.chmod(filepath.Join(h.dir, "sec"), 0)
+	out, err := h.cmd("git", "status", "--porcelain", "--untracked-files=all").Output()
+	if err != nil || len(out) != 0 {
+		h.t.Fatalf("premise: git status should list nothing and exit 0, got %v:\n%s", err, out)
 	}
 }
 
@@ -307,6 +344,7 @@ func TestCheckScriptRunsAgainAfter(t *testing.T) {
 			h.write("extra/new.go", "package extra\n")
 			h.wantPlainStatusClean()
 		}},
+		"an untracked directory git cannot open": {change: (*checkHook).makeUnreadableDir},
 		"a mode change hidden by core.fileMode": {
 			before: func(h *checkHook) { h.git("config", "core.fileMode", "false") },
 			change: func(h *checkHook) {
@@ -445,6 +483,48 @@ func TestCheckScriptFailureRemovesTheRecord(t *testing.T) {
 	}
 }
 
+// The failure belongs to the commit the check moved HEAD to as well, so that
+// commit loses its record too.
+func TestCheckScriptFailureRemovesTheRecordOfTheCommitItMovedTo(t *testing.T) {
+	h := newCheckHook(t)
+	first := h.git("rev-parse", "HEAD")
+	h.git("commit", "-q", "--allow-empty", "-m", "second")
+	second := h.git("rev-parse", "HEAD")
+	h.recordPass()
+
+	h.git("checkout", "-q", "--detach", first)
+	h.control("during", "git checkout -q --detach "+second+"\n")
+	h.control("fail", "")
+	h.wantFail("the stop that moves HEAD and fails", "1")
+	h.clear("during")
+	h.clear("fail")
+	if got := h.git("rev-parse", "HEAD"); got != second {
+		t.Fatalf("premise: the check should have moved HEAD to %s, got %s", second, got)
+	}
+	h.wantRun("the stop on the commit it moved to")
+}
+
+// HEAD moves after the hook read it and before it looks at the tree: the clean
+// tree is then another commit's, and the first one's record says nothing of it.
+func TestCheckScriptRunsWhenHeadMovesWhileItLooks(t *testing.T) {
+	h := newCheckHook(t)
+	h.recordPass()
+	first := h.git("rev-parse", "HEAD")
+	h.control("git-race", "git commit -q --allow-empty -m race\n")
+	h.wantRun("the stop during which HEAD moves")
+	if h.git("rev-parse", "HEAD") == first {
+		t.Fatal("premise: HEAD should have moved")
+	}
+}
+
+func TestCheckScriptDoesNotRecordWithADirectoryGitCannotOpen(t *testing.T) {
+	h := newCheckHook(t)
+	h.makeUnreadableDir()
+	h.wantRun("the first stop")
+	h.wantRun("the second stop")
+	h.wantNoRecords()
+}
+
 func TestCheckScriptGivingUpRecordsNothing(t *testing.T) {
 	h := newCheckHook(t)
 	h.control("fail", "")
@@ -521,8 +601,8 @@ func TestCheckScriptNeverSkipsWithoutAWorkingGo(t *testing.T) {
 	}
 }
 
-// A record that cannot be written or removed costs a run of the check, and
-// nothing else: the exit code and stderr are those of a hook without records.
+// A record that cannot be written costs a run of the check, and nothing else:
+// the exit code and stderr are those of a hook without records.
 func TestCheckScriptSurvivesAnUnusableRecordPath(t *testing.T) {
 	for name, block := range map[string]func(h *checkHook){
 		"a file where the directory goes": func(h *checkHook) {
@@ -546,6 +626,39 @@ func TestCheckScriptSurvivesAnUnusableRecordPath(t *testing.T) {
 			h.wantFail("a failing stop", "1")
 		})
 	}
+}
+
+// A record that cannot be removed does not change how a failing check ends: the
+// same exit code, and not a word more on stderr.
+func TestCheckScriptSurvivesARecordItCannotRemove(t *testing.T) {
+	// failOn records a pass, takes permissions away, and fails the check there
+	// with a dirty tree, because on a clean one the record would skip it.
+	failOn := func(t *testing.T, lock func(h *checkHook, record string)) *checkHook {
+		h := newCheckHook(t)
+		h.recordPass()
+		record := h.recordPath()
+		lock(h, record)
+		if err := os.Remove(record); err == nil {
+			t.Fatal("premise: the record should not be removable")
+		}
+		h.write("new.txt", "new\n")
+		h.control("fail", "")
+		h.wantFail("the failing stop", "1")
+		h.clear("fail")
+		h.remove("new.txt")
+		return h
+	}
+	t.Run("a read-only directory", func(t *testing.T) {
+		h := failOn(t, func(h *checkHook, record string) { h.chmod(filepath.Dir(record), 0o555) })
+		h.wantRun("the stop back in the recorded state")
+	})
+	// Nothing can retire this record, so only the failing stop is asserted.
+	t.Run("a read-only directory and record", func(t *testing.T) {
+		failOn(t, func(h *checkHook, record string) {
+			h.chmod(record, 0o444)
+			h.chmod(filepath.Dir(record), 0o555)
+		})
+	})
 }
 
 const lockFailure = "acceptance-lock check failed (attempt 1 of 3): acceptance tests are locked and must be restored to their state at the merge base with origin/main. Changed locked paths:\n  " + lockedFile + "\n"
