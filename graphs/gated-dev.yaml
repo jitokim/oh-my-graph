@@ -234,7 +234,8 @@ nodes:
         {{ artifacts.review | inline }}
       Your grant is exactly this: Read, `Bash(git push *)`,
       `Bash(gh pr create *)`, `Bash(gh pr view *)`, `Bash(git status*)`,
-      `Bash(git log*)` and `Edit(./.omg-pr-body.md)` — writing ONE file,
+      `Bash(git log*)`, `Bash(rm -f .omg-pr-body.md)` and
+      `Edit(./.omg-pr-body.md)` — writing ONE file,
       `.omg-pr-body.md` in your working directory. Any other call is denied,
       not asked about. This node never commits, amends, rebases, resets or
       checks out: the HEAD you publish is the one a person approved, so push
@@ -247,8 +248,9 @@ nodes:
            an earlier run left one there, Read it first, then overwrite it).
         2. Run `gh pr create --title '<one line>' --body-file .omg-pr-body.md`,
            plus any other flag asked for above (such as `--draft`).
-        3. Leave `.omg-pr-body.md` where it is once the PR is open: it is
-           not part of the change, and the engine removes it.
+        3. Once the PR is open, delete the file with
+           `rm -f .omg-pr-body.md`, spelled exactly so and as its own call:
+           it is not part of the change.
       Every Bash call is ONE program, run in this working directory: no `cd`,
       `&&`, `;`, `|`, redirect or heredoc. A denied call means the FORM was
       wrong, not the goal: re-issue it in the form above before you give up
@@ -262,8 +264,9 @@ nodes:
       line of context ahead of the token fails this node even when the PR
       is open.
     # Push and open, never fix, never commit. Each Bash rule is one verb the
-    # prompt names; the one write is the body file, as in pr-publish (#294).
-    allowed_tools: [Read, "Bash(git push *)", "Bash(gh pr create *)", "Bash(gh pr view *)", "Bash(git status*)", "Bash(git log*)", "Edit(./.omg-pr-body.md)"]
+    # prompt names; the one write is the body file, as in pr-publish (#294),
+    # and the `rm` rule has no wildcard, so it deletes that file and no other.
+    allowed_tools: [Read, "Bash(git push *)", "Bash(gh pr create *)", "Bash(gh pr view *)", "Bash(git status*)", "Bash(git log*)", "Bash(rm -f .omg-pr-body.md)", "Edit(./.omg-pr-body.md)"]
     permission_mode: dontAsk
     handoff: artifact
     # The URL is the payload that makes the token an assertion — pr-publish's
@@ -272,9 +275,9 @@ nodes:
     # pull request really has, and deletes the pin only when that is the pin
     # (header, "The pin"). A missing pin fails closed; a failing `gh` fails
     # on its exit status, even if it printed the pin.
-    # The `rm -f` comes first because the grant no longer allows
-    # pr-publish's `git clean` step, and a stray untracked body file stops the
-    # engine from removing the lane worktree.
+    # The `rm -f` comes first as the backstop for a node that skipped its own
+    # delete step: a stray untracked body file stops the engine from removing
+    # the lane worktree.
     success_check:
       exit_zero: true
       result_matches: '^[*_`\s]*PR[*_`\s:]*https?://\S'

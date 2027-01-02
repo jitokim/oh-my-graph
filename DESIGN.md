@@ -205,11 +205,21 @@ model keeps its raw text.
   `--body` was denied under a matching grant
   (`docs/measurements/0213b-compound-commands-defeat-grants.md`, class C), and
   a heredoc or `$(…)` is compound. Once the PR is open, the node deletes the
-  file with `git clean -f -- .omg-pr-body.md`, which `Bash(git *)` already
-  admits. If it were left untracked, run-end `git worktree remove` (which
+  file with `rm -f .omg-pr-body.md`, under a rule for exactly that command:
+  `Bash(rm -f .omg-pr-body.md)`. The rule has no wildcard because `Bash(rm *)`
+  would let a publish node delete any file, and even `.omg-pr-body.md*` would
+  admit a second path after the first. Measured on Claude Code 2.1.358 with
+  `dontAsk` and no loaded settings (one trial): the rule let that command run
+  and denied `rm -f keep.txt` and `rm -f .omg-pr-body.md keep.txt`. The step is
+  not `git clean`, which `Bash(git *)` admits, because a repository whose Claude
+  settings deny `git clean` (this one does) refuses it. `gated-dev`'s inline
+  `pr` holds the same rule and step, and its engine-run verify still starts with
+  the same `rm -f` for a node that skipped it. If the file were left
+  untracked, run-end `git worktree remove` (which
   never passes `--force`) would refuse and keep a published lane's worktree.
   `TestRepairRoundApplyIsToldTheGrantItHolds` and
-  `TestPRPublishPassesItsBodyThroughAGrantedFile` pin both.
+  `TestPRPublishPassesItsBodyThroughAGrantedFile` pin both, and
+  `TestGatedDevPRDeletesOnlyItsBodyFile_294` pins `gated-dev`'s delete.
   **Considered and not done: the engine appending each node's `Bash(...)`
   patterns to its prompt.** There are four reasons. (1) For a hand-written graph
   the argv is not the whole grant: the user's settings are another rule source

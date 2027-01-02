@@ -33,7 +33,8 @@ node:
   type: claude-run
   prompt: |
     {{ with.publish }}
-    Your grant is exactly this: `git`, `gh`, Read, and writing ONE file,
+    Your grant is exactly this: `git`, `gh`, the one command
+    `rm -f .omg-pr-body.md`, Read, and writing ONE file,
     `.omg-pr-body.md` in your working directory. Any other call is denied,
     not asked about. A body passed inline is denied even though it starts
     with `gh`: a multi-line `--body '…'`, a heredoc and a `$(…)` are all
@@ -45,8 +46,8 @@ node:
       3. Never `git add` or commit `.omg-pr-body.md`; it is not part of the
          change.
       4. Once the PR is open, delete the file with
-         `git clean -f -- .omg-pr-body.md`: a stray untracked file stops the
-         run's worktree from being removed.
+         `rm -f .omg-pr-body.md`, spelled exactly so and as its own call: a
+         stray untracked file stops the run's worktree from being removed.
     Every Bash call is ONE program: no `cd`, `&&`, `;`, `|`, redirect or
     heredoc. To act in another directory, use `git -C <dir>`. A denied call
     means the FORM was wrong, not the goal: re-issue it in the form above
@@ -73,7 +74,12 @@ node:
   # Code's `Edit(<path>)` rule is the one that covers the Write tool, and `./`
   # anchors it to the node's working directory. That spelling follows the
   # CLI's documented rule syntax and has not been measured here.
-  allowed_tools: [Read, "Bash(git *)", "Bash(gh *)", "Edit(./.omg-pr-body.md)"]
+  #
+  # The `rm` rule deletes that file and nothing else, so it has no wildcard:
+  # `Bash(rm *)` would let this node delete any file. It is not `git clean`,
+  # which `Bash(git *)` admits, because a repository whose Claude settings deny
+  # `git clean` (this one does) refuses that call and the file stays.
+  allowed_tools: [Read, "Bash(git *)", "Bash(gh *)", "Bash(rm -f .omg-pr-body.md)", "Edit(./.omg-pr-body.md)"]
   permission_mode: dontAsk
   handoff: artifact
   # The URL is the payload that makes this an assertion: `gh` prints one only
