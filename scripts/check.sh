@@ -14,16 +14,23 @@
 #     hook, and steps 4 and 5 are not run. With no merge base it is skipped
 #     with a note.
 #  4. Recorded-pass skip: if step 5 already passed on this HEAD commit with the
-#     same check command, `go version` and `go env GOFLAGS GOOS GOARCH
-#     CGO_ENABLED`, and the tree is clean, the session stops at once, as after a
-#     pass. Anything uncertain goes on to step 5.
+#     same content of this script, check command, `go version` and `go env
+#     GOFLAGS GOOS GOARCH CGO_ENABLED`, and the tree is clean, the session stops
+#     at once, as after a pass. An ignored file makes the tree not clean, except
+#     inside the two places `make local` itself writes: `bin/` at the repository
+#     root and any directory named `.oh-my-graph-go`. When step 3 could not be
+#     done there is no skip, and anything uncertain goes on to step 5.
 #  5. The local check (`make local`). A pass is recorded for step 4 only when
 #     the tree was clean and nothing step 4 compares changed, before and after
 #     it ran; a failure removes the commit's record.
 #
 # The records are files named by commit in `oh-my-graph-check/` inside the git
-# common directory, so the worktrees of one repository share them. They save
-# repeated work and prove nothing: anyone who can write there can forge one.
+# directory of the working tree (`.git/` in the main one), so linked worktrees do
+# not share them. They save repeated work and prove nothing: anyone who can write
+# there can forge one. A record does not cover:
+#
+#  - a test that fails only sometimes: one pass is enough (CI runs separately);
+#  - other programs the tests use (git, sh, ...) changing version.
 #
 # A failure in step 3 or 5 exits 2 with the reason on stderr (the changed
 # locked paths, or the tail of the check output), which sends Claude back to
@@ -102,44 +109,77 @@ count_file=$count_dir/$sid.count
 # --- pass records (steps 4 and 5) ---------------------------------------------
 # One rule for everything here: when in doubt, run the check.
 
-# head_commit prints the full sha of HEAD.
-head_commit() {
-	git -C "$root" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null
+# is_object_name succeeds only if $1 is a full hexadecimal object name. The
+# digits are spelled out because a locale can widen a range such as a-f.
+is_object_name() {
+	case $1 in
+	*[!0123456789abcdef]*) return 1 ;;
+	esac
+	[ "${#1}" -eq 40 ] || [ "${#1}" -eq 64 ]
 }
 
-# record_dir_path prints the absolute path of the record directory. git may
-# print the common directory relative to $root. CDPATH is emptied because it can
-# make cd go elsewhere, and print.
+# head_commit prints the full sha of HEAD, and fails if git gives anything else.
+head_commit() {
+	head_sha=$(git -C "$root" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || return 1
+	is_object_name "$head_sha" || return 1
+	printf '%s\n' "$head_sha"
+}
+
+# script_hash prints the object name of this script's content, without content
+# filters. $0 may be relative to the directory the hook was started in, so this
+# must run there: no cd before it, and no `git -C`.
+script_hash() {
+	script_sha=$(git hash-object --no-filters -- "$0" 2>/dev/null) || return 1
+	is_object_name "$script_sha" || return 1
+	printf '%s\n' "$script_sha"
+}
+
+# record_dir_path prints the absolute path of this working tree's own record
+# directory, which may not exist yet. git may print it relative to $root. CDPATH
+# is emptied because it can make cd go elsewhere, and print.
 record_dir_path() {
-	common=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null) || return 1
-	[ -n "$common" ] || return 1
-	common=$(CDPATH='' cd "$root" 2>/dev/null && CDPATH='' cd "$common" 2>/dev/null && pwd -P) || return 1
-	printf '%s/oh-my-graph-check\n' "$common"
+	dir=$(git -C "$root" rev-parse --git-path oh-my-graph-check 2>/dev/null) || return 1
+	case $dir in
+	'') return 1 ;;
+	/*) ;;
+	*)
+		root_abs=$(CDPATH='' cd "$root" 2>/dev/null && pwd -P) && [ -n "$root_abs" ] || return 1
+		dir=$root_abs/$dir
+		;;
+	esac
+	printf '%s\n' "$dir"
 }
 
 # git_silent runs git in $root and succeeds only if it exits 0 and prints nothing
 # at all. stderr counts: a directory git cannot open is only a warning there,
 # with exit 0 and nothing listed. The -c options undo configuration that makes
-# git overlook a change.
+# git overlook a change, and the two variables would change what the pathspecs in
+# tree_clean match: nothing at all, or `BIN/` as well as `bin/`.
 git_silent() {
-	listing=$(git -C "$root" -c core.fsmonitor=false -c core.untrackedCache=false \
+	listing=$(GIT_LITERAL_PATHSPECS=0 GIT_ICASE_PATHSPECS=0 git -C "$root" \
+		-c core.fsmonitor=false -c core.untrackedCache=false \
 		-c core.fileMode=true -c core.symlinks=true -c core.ignoreCase=false \
 		-c core.trustctime=true -c core.checkStat=default "$@" 2>&1) && [ -z "$listing" ]
 }
 
 # tree_clean succeeds only when git shows no staged, unstaged or untracked
-# change, whatever the configuration and index flags say. Each git command's
-# exit status is read on its own, because a pipeline would hide it.
+# change and no ignored file outside the two places named below, whatever the
+# configuration and index flags say. Each git command's exit status is read on
+# its own, because a pipeline would hide it.
 tree_clean() {
 	git_silent status --porcelain --untracked-files=all --ignore-submodules=none || return 1
 
-	# Only the repository's own .gitignore files may hide an untracked file:
-	# not core.excludesFile, not .git/info/exclude.
-	git_silent ls-files --others --exclude-per-directory=.gitignore || return 1
+	# No untracked file, ignored or not: without an exclude option ls-files lists
+	# them all. The two exceptions are what `make local` itself creates: bin/ at
+	# the repository root, and any .oh-my-graph-go directory. The trailing /**
+	# matches only what is inside a directory, so a plain file or a symlink of
+	# either name is still listed.
+	git_silent ls-files --others -- ':(top)' \
+		':(top,exclude,glob)bin/**' ':(top,exclude,glob)**/.oh-my-graph-go/**' || return 1
 
-	# An untracked .gitignore holding `*` hides itself and its whole directory
-	# from both listings above, so look for one with no exclusions at all.
-	git_silent --glob-pathspecs ls-files --others -- '**/.gitignore' || return 1
+	# Even in those two, only a .gitignore file may hide an untracked file: not
+	# core.excludesFile, not .git/info/exclude.
+	git_silent ls-files --others --exclude-per-directory=.gitignore || return 1
 
 	# `H` is a plain tracked file. Every other line is doubt: a lowercase tag is
 	# assume-unchanged, `S` or `s` is skip-worktree, and git status does not look
@@ -150,18 +190,19 @@ tree_clean() {
 	[ "$?" -eq 1 ]
 }
 
-# clean_key prints everything a pass depends on, and fails if any of it cannot
-# be read or the tree is not clean. go runs in $root because go.mod can select
-# the toolchain. HEAD is read again last, so a commit made meanwhile cannot pair
-# one commit's key with another's clean tree.
+# clean_key prints everything a record is compared on, this script's own content
+# included, and fails if any of it cannot be read or the tree is not clean. go runs
+# in $root because go.mod can select the toolchain. HEAD is read again last, so a
+# commit made meanwhile cannot pair one commit's key with another's clean tree.
 clean_key() {
-	key_head=$(head_commit) && [ -n "$key_head" ] || return 1
+	key_head=$(head_commit) || return 1
+	key_script=$(script_hash) || return 1
 	key_version=$(CDPATH='' cd "$root" >/dev/null 2>&1 && go version 2>/dev/null) && [ -n "$key_version" ] || return 1
 	key_env=$(CDPATH='' cd "$root" >/dev/null 2>&1 && go env GOFLAGS GOOS GOARCH CGO_ENABLED 2>/dev/null) && [ -n "$key_env" ] || return 1
 	tree_clean || return 1
 	[ "$(head_commit)" = "$key_head" ] || return 1
-	printf 'commit: %s\ngo version: %s\ngo env:\n%s\ncheck command: %s\n' \
-		"$key_head" "$key_version" "$key_env" "$check_cmd"
+	printf 'commit: %s\ncheck.sh: %s\ngo version: %s\ngo env:\n%s\ncheck command: %s\n' \
+		"$key_head" "$key_script" "$key_version" "$key_env" "$check_cmd"
 }
 
 # has_record reports whether commit $1 has a record that is exactly key $2. The
@@ -212,11 +253,13 @@ trap 'exit 1' HUP INT TERM
 # uncommitted changes both count. --no-renames keeps a renamed locked file
 # visible as a deletion; --diff-filter=MD allows files added since the merge
 # base. Paths stay one per line in a file and are read with `read -r`, so
-# spaces are safe.
+# spaces are safe. lock_checked stays empty when the comparison could not be made.
+lock_checked=''
 base=$(git -C "$root" merge-base origin/main HEAD 2>/dev/null)
 base_rc=$?
 if [ "$base_rc" -eq 0 ] && [ -n "$base" ]; then
 	if git -C "$root" -c core.quotePath=false diff --name-only --no-renames --diff-filter=MD "$base" -- >"$out" 2>&1; then
+		lock_checked=yes
 		grep -E '(_acceptance_test\.go$|(^|/)testdata/acceptance/)' "$out" >"$locked"
 	else
 		printf 'note: acceptance-lock check skipped: git diff against the merge base failed.\n' >&2
@@ -231,9 +274,10 @@ if [ ! -s "$locked" ]; then
 	record_dir=$(record_dir_path) || record_dir=''
 	head_before=$(head_commit) || head_before=''
 
-	# Recorded-pass skip. An empty key means "do not skip, do not record".
+	# Recorded-pass skip. An empty key means "do not skip, do not record". An
+	# acceptance lock that could not be checked means "do not skip" only.
 	key_before=$(clean_key) || key_before=''
-	if [ -n "$key_before" ] && has_record "$head_before" "$key_before"; then
+	if [ -n "$lock_checked" ] && [ -n "$key_before" ] && has_record "$head_before" "$key_before"; then
 		rm -f "$count_file"
 		exit 0
 	fi

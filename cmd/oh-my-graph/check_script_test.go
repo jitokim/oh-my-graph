@@ -29,16 +29,20 @@ const lockedFile = "x_acceptance_test.go"
 //	go-env      what the fake `go env` prints
 //	go-fail     while present, the `go` subcommand it names exits 127
 //	git-fail    while present, a git command line containing its text exits 1
+//	git-head    while present, what git answers when asked for HEAD's commit
 //	git-race    while present, a script run just before the hook's strict git status
 type checkHook struct {
 	*scriptRepo
 	ctl     string
 	command string
+	script  string   // the check.sh to run; a relative path is resolved by the shell
+	env     []string // added to the hook's environment
 }
 
 func newCheckHook(t *testing.T) *checkHook {
 	t.Helper()
 	h := &checkHook{scriptRepo: newScriptRepo(t), ctl: t.TempDir()}
+	h.script = filepath.Join(h.dir, "scripts", "check.sh")
 	h.write(lockedFile, "package x\n")
 	h.commit("locked file")
 	h.git("update-ref", "refs/remotes/origin/main", "HEAD")
@@ -68,6 +72,9 @@ esac
 `)
 	h.executable("git", `if [ -f '`+h.ctl+`/git-fail' ]; then
 	case "$*" in *"$(cat '`+h.ctl+`/git-fail')"*) exit 1 ;; esac
+fi
+if [ -f '`+h.ctl+`/git-head' ]; then
+	case "$*" in *'HEAD^{commit}'*) cat '`+h.ctl+`/git-head'; exit 0 ;; esac
 fi
 if [ -f '`+h.ctl+`/git-race' ]; then
 	case "$*" in *--untracked-files=all*) . '`+h.ctl+`/git-race' ;; esac
@@ -148,11 +155,12 @@ func (h *checkHook) makeUnreadableDir() {
 // stopIn fires the hook as Claude Code does, with the session's JSON on stdin.
 func (h *checkHook) stopIn(dir string) (int, string) {
 	h.t.Helper()
-	cmd := h.cmd(posixShell(), filepath.Join(h.dir, "scripts", "check.sh"))
+	cmd := h.cmd(posixShell(), h.script)
 	cmd.Dir = dir
 	cmd.Env = append(cmd.Env,
 		"PATH="+filepath.Join(h.ctl, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"TMPDIR="+h.ctl, "CHECK_CMD="+h.command, "CLAUDE_PROJECT_DIR=")
+	cmd.Env = append(cmd.Env, h.env...)
 	cmd.Stdin = strings.NewReader(`{"session_id":"s1","permission_mode":"default"}`)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -272,17 +280,77 @@ func TestCheckScriptSkipsFromASubdirectory(t *testing.T) {
 	}
 }
 
-func TestCheckScriptSharesTheRecordAcrossWorktrees(t *testing.T) {
+// The script may be named relative to the directory the hook is started in,
+// which need not be the repository root. Its content must still be found.
+func TestCheckScriptSkipsWhenNamedRelativeToASubdirectory(t *testing.T) {
+	h := newCheckHook(t)
+	h.script = filepath.Join("..", "scripts", "check.sh")
+	for i := 0; i < 2; i++ {
+		if code, stderr := h.stopIn(filepath.Join(h.dir, "changelog.d")); code != 0 || stderr != "" {
+			t.Fatalf("stop %d: exit %d, stderr %q", i+1, code, stderr)
+		}
+	}
+	if got := h.runs(); got != 1 {
+		t.Errorf("check ran %d times, want 1", got)
+	}
+}
+
+func TestCheckScriptKeepsOneRecordPerWorktree(t *testing.T) {
 	h := newCheckHook(t)
 	h.recordPass()
 	lane := filepath.Join(t.TempDir(), "lane")
 	h.git("worktree", "add", "-q", "--detach", lane)
-	if code, stderr := h.stopIn(lane); code != 0 || stderr != "" {
-		t.Fatalf("exit %d, stderr %q", code, stderr)
+	stopInLane := func(what string, wantCode, wantRuns int) {
+		t.Helper()
+		if code, stderr := h.stopIn(lane); code != wantCode {
+			t.Fatalf("%s: exit %d, want %d, stderr %q", what, code, wantCode, stderr)
+		}
+		if got := h.runs(); got != wantRuns {
+			t.Fatalf("%s: check ran %d times in all, want %d", what, got, wantRuns)
+		}
 	}
-	if got := h.runs(); got != 1 {
-		t.Errorf("check ran %d times, want 1: a worktree reads the common directory's record", got)
+	stopInLane("the first stop in the worktree", 0, 2)
+	stopInLane("the second stop in the worktree", 0, 2)
+	record := filepath.Join(h.dir, ".git", "worktrees", "lane", "oh-my-graph-check", h.git("rev-parse", "HEAD"))
+	if _, err := os.Stat(record); err != nil {
+		t.Errorf("the worktree should have its own record: %v", err)
 	}
+
+	// A failure in the worktree removes its record, not the main one's.
+	if err := os.WriteFile(filepath.Join(lane, "new.txt"), []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.control("fail", "")
+	stopInLane("the failing stop in the worktree", 2, 3)
+	h.clear("fail")
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the failure left the worktree's record behind (stat: %v)", err)
+	}
+	h.wantSkip("the stop in the main working tree")
+}
+
+// A pass says nothing about a hook that has changed since. The case edits a copy
+// of the script outside the repository, so the tree stays clean.
+func TestCheckScriptRunsAgainAfterItChanged(t *testing.T) {
+	newCopy := func(t *testing.T) *checkHook {
+		h := newCheckHook(t)
+		h.control("check-copy.sh", h.read("scripts/check.sh"))
+		h.script = filepath.Join(h.ctl, "check-copy.sh")
+		return h
+	}
+	t.Run("between two stops", func(t *testing.T) {
+		h := newCopy(t)
+		h.recordPass()
+		h.control("check-copy.sh", h.read("scripts/check.sh")+"# changed\n")
+		h.wantRun("the stop after the script changed")
+		h.wantSkip("the stop after a pass with the changed script")
+	})
+	t.Run("during the check", func(t *testing.T) {
+		h := newCopy(t)
+		h.control("during", "echo '# changed' >>'"+h.script+"'\n")
+		h.wantRun("the stop that changes the script")
+		h.wantNoRecords()
+	})
 }
 
 // What `make local` builds must be ignored by this repository's own .gitignore,
@@ -299,6 +367,72 @@ func TestCheckScriptRecordsAPassThatBuiltTheBinary(t *testing.T) {
 	h.recordPass()
 	if !h.exists("bin/oh-my-graph") {
 		t.Error("premise: the check should have built bin/oh-my-graph")
+	}
+}
+
+// The test suite leaves .oh-my-graph-go directories behind, each hidden by its
+// own untracked .gitignore.
+func TestCheckScriptRecordsAPassThatMadeGoCaches(t *testing.T) {
+	for _, dir := range []string{".oh-my-graph-go", "cmd/x/.oh-my-graph-go"} {
+		t.Run(dir, func(t *testing.T) {
+			h := newCheckHook(t)
+			h.control("during", "mkdir -p "+dir+"/cache/00 && echo '*' >"+dir+"/.gitignore && echo entry >"+dir+"/cache/00/entry\n")
+			h.recordPass()
+			if !h.exists(dir + "/cache/00/entry") {
+				t.Error("premise: the check should have made the cache")
+			}
+		})
+	}
+}
+
+// Every path here is ignored, so a plain git status is clean, and none of them
+// is one of the two places an ignored file may be.
+func TestCheckScriptRunsAgainAfterAnIgnoredFile(t *testing.T) {
+	const ignore = "hidden.go\nbin\nBIN\n.oh-my-graph-go\n"
+	write := func(rel string) func(h *checkHook) {
+		return func(h *checkHook) { h.write(rel, "new\n") }
+	}
+	symlink := func(rel string) func(h *checkHook) {
+		return func(h *checkHook) {
+			target := filepath.Join(h.ctl, "target")
+			if err := os.Mkdir(target, 0o755); err != nil {
+				h.t.Fatal(err)
+			}
+			h.control("target/new", "new\n")
+			if err := os.Symlink(target, filepath.Join(h.dir, rel)); err != nil {
+				h.t.Fatal(err)
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		env    string
+		change func(h *checkHook)
+	}{
+		"a file":                           {change: write("hidden.go")},
+		"a file in a tracked directory":    {change: write("changelog.d/hidden.go")},
+		"bin below the root":               {change: write("q/bin/new")},
+		"a plain file named bin":           {change: write("bin")},
+		"a symlink named bin":              {change: symlink("bin")},
+		"a plain file named as the cache":  {change: write(".oh-my-graph-go")},
+		"a nested file named as the cache": {change: write("q/.oh-my-graph-go")},
+		"a symlink named as the cache":     {change: symlink(".oh-my-graph-go")},
+		"a file, under literal pathspecs":  {"GIT_LITERAL_PATHSPECS=1", write("hidden.go")},
+		"BIN, under ignore-case pathspecs": {"GIT_ICASE_PATHSPECS=1", write("BIN/new")},
+		"q/bin, under no-glob pathspecs":   {"GIT_NOGLOB_PATHSPECS=1", write("q/bin/new")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCheckHook(t)
+			h.write(".gitignore", ignore)
+			h.commit("ignore files")
+			if tc.env != "" {
+				h.env = append(h.env, tc.env)
+			}
+			h.recordPass()
+			tc.change(h)
+			h.wantPlainStatusClean()
+			h.wantRun("the stop after the ignored file")
+			h.wantRun("another stop with the ignored file there")
+		})
 	}
 }
 
@@ -336,6 +470,13 @@ func TestCheckScriptRunsAgainAfter(t *testing.T) {
 			before: func(h *checkHook) { h.write(".git/info/exclude", "new.txt\n") },
 			change: func(h *checkHook) {
 				h.write("new.txt", "new\n")
+				h.wantPlainStatusClean()
+			},
+		},
+		"a build in bin/ hidden only by info/exclude": {
+			before: func(h *checkHook) { h.write(".git/info/exclude", "/bin/\n") },
+			change: func(h *checkHook) {
+				h.write("bin/new", "new\n")
 				h.wantPlainStatusClean()
 			},
 		},
@@ -394,9 +535,10 @@ func TestCheckScriptRunsAgainAfter(t *testing.T) {
 		"git ls-files failing on untracked files": {change: func(h *checkHook) {
 			h.control("git-fail", "--exclude-per-directory")
 		}},
-		"git ls-files failing on untracked .gitignore files": {change: func(h *checkHook) {
-			h.control("git-fail", "--glob-pathspecs")
+		"git ls-files failing on ignored files": {change: func(h *checkHook) {
+			h.control("git-fail", "ls-files --others -- ")
 		}},
+		"git failing to hash the script":      {change: func(h *checkHook) { h.control("git-fail", "hash-object") }},
 		"git ls-files failing on index flags": {change: func(h *checkHook) { h.control("git-fail", "ls-files -v") }},
 		"an emptied record": {change: func(h *checkHook) {
 			if err := os.Truncate(h.recordPath(), 0); err != nil {
@@ -601,6 +743,48 @@ func TestCheckScriptNeverSkipsWithoutAWorkingGo(t *testing.T) {
 	}
 }
 
+func TestCheckScriptDoesNotRecordWhenItCannotHashItself(t *testing.T) {
+	h := newCheckHook(t)
+	h.control("git-fail", "hash-object")
+	h.wantRun("the first stop")
+	h.wantRun("the second stop")
+	h.wantNoRecords()
+}
+
+// HEAD's sha names a file and is compared, so only a full object name will do.
+func TestCheckScriptWantsAFullObjectNameForHead(t *testing.T) {
+	sha1 := strings.Repeat("0123456789abcdef", 3)[:40]
+	for name, head := range map[string]string{
+		"nothing":         "",
+		"an abbreviation": sha1[:12],
+		"39 digits":       sha1[:39],
+		"41 digits":       sha1 + "0",
+		"upper case":      strings.ToUpper(sha1),
+		"a letter past f": sha1[:39] + "g",
+		"an accent":       sha1[:38] + "é",
+		"a path":          "../" + sha1[:37],
+		"two lines":       sha1[:20] + "\n" + sha1[:19],
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCheckHook(t)
+			h.control("git-head", head+"\n")
+			h.wantRun("the first stop")
+			h.wantRun("the second stop")
+			h.wantNoRecords()
+		})
+	}
+	for name, head := range map[string]string{
+		"40 digits": sha1,
+		"64 digits": strings.Repeat("0123456789abcdef", 4),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCheckHook(t)
+			h.control("git-head", head+"\n")
+			h.recordPass()
+		})
+	}
+}
+
 // A record that cannot be written costs a run of the check, and nothing else:
 // the exit code and stderr are those of a hook without records.
 func TestCheckScriptSurvivesAnUnusableRecordPath(t *testing.T) {
@@ -667,16 +851,51 @@ const lockFailure = "acceptance-lock check failed (attempt 1 of 3): acceptance t
 // two steps makes this fail: the lock is checked before the skip.
 func TestCheckScriptLockFailsACommitWithARecordedPass(t *testing.T) {
 	h := newCheckHook(t)
+	base := h.git("rev-parse", "refs/remotes/origin/main")
 	h.write(lockedFile, "package changed\n")
 	h.commit("change the locked file")
-	base := h.git("rev-parse", "refs/remotes/origin/main")
-	h.git("update-ref", "-d", "refs/remotes/origin/main")
-	const note = "note: acceptance-lock check skipped: no merge base with origin/main.\n"
-	h.wantStop("the first stop, with no lock to check", 0, true, note)
-	h.wantStop("the second stop, with no lock to check", 0, false, note)
+	// While origin/main has the change too, the lock holds and the pass counts.
+	h.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	h.write("work.txt", "more work\n")
+	h.commit("more work")
+	h.recordPass()
 
 	h.git("update-ref", "refs/remotes/origin/main", base)
 	h.wantStop("the stop with the lock broken", 2, false, lockFailure)
+}
+
+// A lock nobody could check is doubt, so a recorded pass does not skip then. The
+// last stop proves that the record was good all along.
+func TestCheckScriptRunsWhenTheLockCannotBeChecked(t *testing.T) {
+	type step = func(h *checkHook)
+	for name, tc := range map[string]struct {
+		note            string
+		disable, repair step
+	}{
+		"no merge base": {
+			"note: acceptance-lock check skipped: no merge base with origin/main.\n",
+			func(h *checkHook) {
+				h.git("update-ref", "refs/test/base", "refs/remotes/origin/main")
+				h.git("update-ref", "-d", "refs/remotes/origin/main")
+			},
+			func(h *checkHook) { h.git("update-ref", "refs/remotes/origin/main", "refs/test/base") },
+		},
+		"git diff fails": {
+			"note: acceptance-lock check skipped: git diff against the merge base failed.\n",
+			func(h *checkHook) { h.control("git-fail", "--diff-filter=MD") },
+			func(h *checkHook) { h.clear("git-fail") },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCheckHook(t)
+			h.recordPass()
+			tc.disable(h)
+			h.wantStop("the first stop without the lock check", 0, true, tc.note)
+			h.wantStop("the second stop without the lock check", 0, true, tc.note)
+			tc.repair(h)
+			h.wantSkip("the stop with the lock checked again")
+		})
+	}
 }
 
 func TestCheckScriptSkipClearsTheAttemptCounter(t *testing.T) {
