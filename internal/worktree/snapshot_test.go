@@ -106,6 +106,48 @@ func TestRemoteLeg_ACommitTheRunDidNotMakeIsNotAttributable(t *testing.T) {
 	}
 }
 
+// Known false positive (#449): someone else's commit, made on main and pushed
+// while the run goes, is labelled run_commit once the run's lane contains it,
+// though the run did not make it. The first case pins today's behaviour, not
+// the wanted one: whoever fixes #449 is meant to change its expectations. The
+// second shows the label comes from the lane containing the commit.
+func TestRemoteLeg_ConcurrentCommitIsRunCommitOnlyWhenTheLaneContainsIt(t *testing.T) {
+	cases := []struct {
+		name        string
+		laneMerges  bool
+		attribution runstate.RemoteAttribution
+	}{
+		{"the lane merges it", true, runstate.AttributionRunCommit},
+		{"the lane never picks it up", false, runstate.AttributionNotAttributable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRemoteFixture(t)
+			lane, err := f.m.Acquire(context.Background(), "lane")
+			if err != nil {
+				t.Fatalf("Acquire: %v", err)
+			}
+			var foreign string
+			diff := f.leg(t, func() {
+				foreign = commitIn(t, f.repo, "someone else's commit")
+				gitIn(t, f.repo, "push", "-q", "origin", "main")
+				if tc.laneMerges {
+					gitIn(t, lane, "merge", "-q", "main")
+				}
+				commitIn(t, lane, "node work")
+				gitIn(t, lane, "push", "-q", "origin", foreign+":refs/heads/feat/theirs")
+			})
+			want := []runstate.RemoteChangeEntry{
+				{Kind: runstate.BranchCreated, Remote: "origin", Branch: "feat/theirs", NewSHA: foreign, Attribution: tc.attribution},
+				{Kind: runstate.BranchMoved, Remote: "origin", Branch: "main", OldSHA: f.base, NewSHA: foreign, Attribution: tc.attribution},
+			}
+			if !reflect.DeepEqual(diff.Entries, want) {
+				t.Fatalf("entries = %+v\nwant      %+v", diff.Entries, want)
+			}
+		})
+	}
+}
+
 func TestRemoteLeg_MovedAndDeletedBranches(t *testing.T) {
 	f := newRemoteFixture(t)
 	gitIn(t, f.repo, "push", "-q", "origin", "main:refs/heads/doomed")
