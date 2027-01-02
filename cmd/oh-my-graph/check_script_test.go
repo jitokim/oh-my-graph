@@ -1,0 +1,584 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// scripts/check.sh, the Claude Code Stop hook, and its rule that a check which
+// already passed on a commit is not run again there. The real script runs under
+// a real sh and git, in a scratch repository one commit ahead of origin/main;
+// the check command only counts its runs, and `go` is a fake whose output a
+// case can change. Everything a case steers the run with lives outside the
+// repository, so that it never makes the tree dirty.
+
+const lockedFile = "x_acceptance_test.go"
+
+// checkHook is a scratch repository plus the control directory beside it:
+//
+//	runs        one line per run of the check command
+//	fail        while present, the check command exits 1
+//	during      while present, a script the check command runs in the repository
+//	go-version  what the fake `go version` prints
+//	go-env      what the fake `go env` prints
+//	go-fail     while present, the `go` subcommand it names exits 127
+//	git-fail    while present, a git command line containing its text exits 1
+type checkHook struct {
+	*scriptRepo
+	ctl     string
+	command string
+}
+
+func newCheckHook(t *testing.T) *checkHook {
+	t.Helper()
+	h := &checkHook{scriptRepo: newScriptRepo(t), ctl: t.TempDir()}
+	h.write(lockedFile, "package x\n")
+	h.commit("locked file")
+	h.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	h.branch()
+	h.write("work.txt", "work\n")
+	h.commit("work")
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.control("go-version", "go version go1.0.0 test/test")
+	h.control("go-env", "\ntestos\ntestarch\n1")
+	h.control("check", `echo run >>'`+h.ctl+`/runs'
+if [ -f '`+h.ctl+`/during' ]; then . '`+h.ctl+`/during'; fi
+echo check output
+[ ! -f '`+h.ctl+`/fail' ]
+`)
+	// The fake go answers only in the repository root, where go.mod would be.
+	h.executable("go", `[ -d scripts ] || exit 1
+if [ -f '`+h.ctl+`/go-fail' ] && [ "$(cat '`+h.ctl+`/go-fail')" = "$1" ]; then exit 127; fi
+case "$*" in
+version) cat '`+h.ctl+`/go-version' ;;
+"env GOFLAGS GOOS GOARCH CGO_ENABLED") cat '`+h.ctl+`/go-env' ;;
+*) exit 2 ;;
+esac
+`)
+	h.executable("git", `if [ -f '`+h.ctl+`/git-fail' ]; then
+	case "$*" in *"$(cat '`+h.ctl+`/git-fail')"*) exit 1 ;; esac
+fi
+exec '`+realGit+`' "$@"
+`)
+	h.command = "sh '" + filepath.Join(h.ctl, "check") + "'"
+	return h
+}
+
+func (h *checkHook) control(name, body string) {
+	h.t.Helper()
+	if err := os.WriteFile(filepath.Join(h.ctl, name), []byte(body), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *checkHook) executable(name, body string) {
+	h.t.Helper()
+	bin := filepath.Join(h.ctl, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// clear takes a control file away again.
+func (h *checkHook) clear(name string) {
+	h.t.Helper()
+	if err := os.Remove(filepath.Join(h.ctl, name)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// remove deletes a file of the repository.
+func (h *checkHook) remove(rel string) {
+	h.t.Helper()
+	if err := os.Remove(filepath.Join(h.dir, rel)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// stopIn fires the hook as Claude Code does, with the session's JSON on stdin.
+func (h *checkHook) stopIn(dir string) (int, string) {
+	h.t.Helper()
+	cmd := h.cmd(posixShell(), filepath.Join(h.dir, "scripts", "check.sh"))
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Env,
+		"PATH="+filepath.Join(h.ctl, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"TMPDIR="+h.ctl, "CHECK_CMD="+h.command, "CLAUDE_PROJECT_DIR=")
+	cmd.Stdin = strings.NewReader(`{"session_id":"s1","permission_mode":"default"}`)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		h.t.Fatalf("check.sh: %v", err)
+	}
+	if stdout.Len() > 0 {
+		h.t.Errorf("the hook printed on stdout: %q", stdout.String())
+	}
+	return cmd.ProcessState.ExitCode(), stderr.String()
+}
+
+func (h *checkHook) runs() int {
+	h.t.Helper()
+	body, err := os.ReadFile(filepath.Join(h.ctl, "runs"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		h.t.Fatal(err)
+	}
+	return strings.Count(string(body), "run\n")
+}
+
+// wantStop fires the hook and wants its exit code, whether the check command
+// ran, and its exact stderr.
+func (h *checkHook) wantStop(what string, code int, ran bool, stderr string) {
+	h.t.Helper()
+	before := h.runs()
+	gotCode, gotStderr := h.stopIn(h.dir)
+	if gotCode != code {
+		h.t.Fatalf("%s: exit = %d, want %d\nstderr:\n%s", what, gotCode, code, gotStderr)
+	}
+	if got := h.runs() > before; got != ran {
+		h.t.Fatalf("%s: check command ran = %v, want %v", what, got, ran)
+	}
+	if gotStderr != stderr {
+		h.t.Fatalf("%s: stderr = %q, want %q", what, gotStderr, stderr)
+	}
+}
+
+func (h *checkHook) wantRun(what string) {
+	h.t.Helper()
+	h.wantStop(what, 0, true, "")
+}
+
+func (h *checkHook) wantSkip(what string) {
+	h.t.Helper()
+	h.wantStop(what, 0, false, "")
+}
+
+func (h *checkHook) wantFail(what, attempt string) {
+	h.t.Helper()
+	h.wantStop(what, 2, true, "check failed: `"+h.command+"` (attempt "+attempt+" of 3)\ncheck output\n")
+}
+
+// recordPass leaves a recorded pass for HEAD and proves that it skips, so that
+// a later run of the check is explained by what the case did in between.
+func (h *checkHook) recordPass() {
+	h.t.Helper()
+	h.wantRun("the first stop")
+	h.wantSkip("a stop after a recorded pass")
+}
+
+func (h *checkHook) recordPath() string {
+	h.t.Helper()
+	return filepath.Join(h.dir, ".git", "oh-my-graph-check", h.git("rev-parse", "HEAD"))
+}
+
+func (h *checkHook) wantNoRecords() {
+	h.t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(h.recordPath()))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		h.t.Fatal(err)
+	}
+	for _, e := range entries {
+		h.t.Errorf("unexpected file in the record directory: %s", e.Name())
+	}
+}
+
+// wantPlainStatusClean proves the case's premise: an ordinary git status does
+// not see the change, so only the script's stricter look can.
+func (h *checkHook) wantPlainStatusClean() {
+	h.t.Helper()
+	if out := h.git("status", "--porcelain"); out != "" {
+		h.t.Fatalf("premise: plain git status should see nothing, got:\n%s", out)
+	}
+}
+
+func TestCheckScriptSkipsACommitThatPassed(t *testing.T) {
+	h := newCheckHook(t)
+	h.wantRun("the first stop")
+	h.wantSkip("the second stop")
+	h.wantSkip("the third stop")
+	if got := h.runs(); got != 1 {
+		t.Errorf("check ran %d times, want 1", got)
+	}
+	// One record, named by the commit, and no temporary file left beside it.
+	entries, err := os.ReadDir(filepath.Dir(h.recordPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != h.git("rev-parse", "HEAD") {
+		t.Errorf("record directory holds %v, want only the commit's record", entries)
+	}
+}
+
+func TestCheckScriptSkipsFromASubdirectory(t *testing.T) {
+	h := newCheckHook(t)
+	sub := filepath.Join(h.dir, "changelog.d")
+	for i := 0; i < 2; i++ {
+		if code, stderr := h.stopIn(sub); code != 0 || stderr != "" {
+			t.Fatalf("stop %d: exit %d, stderr %q", i+1, code, stderr)
+		}
+	}
+	if got := h.runs(); got != 1 {
+		t.Errorf("check ran %d times, want 1", got)
+	}
+}
+
+func TestCheckScriptSharesTheRecordAcrossWorktrees(t *testing.T) {
+	h := newCheckHook(t)
+	h.recordPass()
+	lane := filepath.Join(t.TempDir(), "lane")
+	h.git("worktree", "add", "-q", "--detach", lane)
+	if code, stderr := h.stopIn(lane); code != 0 || stderr != "" {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	if got := h.runs(); got != 1 {
+		t.Errorf("check ran %d times, want 1: a worktree reads the common directory's record", got)
+	}
+}
+
+// What `make local` builds must be ignored by this repository's own .gitignore,
+// or a real pass would always find the tree dirty and never be recorded.
+func TestCheckScriptRecordsAPassThatBuiltTheBinary(t *testing.T) {
+	h := newCheckHook(t)
+	ignore, err := os.ReadFile(filepath.Join("..", "..", ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(".gitignore", string(ignore))
+	h.commit("the real .gitignore")
+	h.control("during", "mkdir -p bin && echo binary >bin/oh-my-graph\n")
+	h.recordPass()
+	if !h.exists("bin/oh-my-graph") {
+		t.Error("premise: the check should have built bin/oh-my-graph")
+	}
+}
+
+func TestCheckScriptRunsAgainAfter(t *testing.T) {
+	type step = func(h *checkHook)
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for name, tc := range map[string]struct{ before, change step }{
+		"a new commit": {change: func(h *checkHook) {
+			h.git("commit", "-q", "--allow-empty", "-m", "more")
+		}},
+		"a modified file": {change: func(h *checkHook) { h.write("work.txt", "changed\n") }},
+		"a staged file": {change: func(h *checkHook) {
+			h.write("new.txt", "new\n")
+			h.git("add", "new.txt")
+		}},
+		"an untracked file": {change: func(h *checkHook) { h.write("new.txt", "new\n") }},
+		"an untracked file hidden by status.showUntrackedFiles": {
+			before: func(h *checkHook) { h.git("config", "status.showUntrackedFiles", "no") },
+			change: func(h *checkHook) {
+				h.write("new.txt", "new\n")
+				h.wantPlainStatusClean()
+			},
+		},
+		"an untracked file hidden by core.excludesFile": {
+			before: func(h *checkHook) {
+				h.control("excludes", "new.txt\n")
+				h.git("config", "core.excludesFile", filepath.Join(h.ctl, "excludes"))
+			},
+			change: func(h *checkHook) {
+				h.write("new.txt", "new\n")
+				h.wantPlainStatusClean()
+			},
+		},
+		"an untracked file hidden by info/exclude": {
+			before: func(h *checkHook) { h.write(".git/info/exclude", "new.txt\n") },
+			change: func(h *checkHook) {
+				h.write("new.txt", "new\n")
+				h.wantPlainStatusClean()
+			},
+		},
+		"an untracked directory that ignores itself": {change: func(h *checkHook) {
+			h.write("extra/.gitignore", "*\n")
+			h.write("extra/new.go", "package extra\n")
+			h.wantPlainStatusClean()
+		}},
+		"a mode change hidden by core.fileMode": {
+			before: func(h *checkHook) { h.git("config", "core.fileMode", "false") },
+			change: func(h *checkHook) {
+				if err := os.Chmod(filepath.Join(h.dir, "work.txt"), 0o755); err != nil {
+					h.t.Fatal(err)
+				}
+				h.wantPlainStatusClean()
+			},
+		},
+		"an edit hidden by core.trustctime": {
+			before: func(h *checkHook) {
+				h.git("config", "core.trustctime", "false")
+				h.git("config", "core.checkStat", "minimal")
+				if err := os.Chtimes(filepath.Join(h.dir, "work.txt"), old, old); err != nil {
+					h.t.Fatal(err)
+				}
+				h.git("update-index", "--refresh")
+			},
+			change: func(h *checkHook) {
+				// git compares ctime in whole seconds, so leave the one it recorded.
+				time.Sleep(1100 * time.Millisecond)
+				h.write("work.txt", "WORK\n") // the same size, and the same mtime:
+				if err := os.Chtimes(filepath.Join(h.dir, "work.txt"), old, old); err != nil {
+					h.t.Fatal(err)
+				}
+				h.wantPlainStatusClean()
+			},
+		},
+		"an assume-unchanged file": {change: func(h *checkHook) {
+			h.git("update-index", "--assume-unchanged", "work.txt")
+			h.write("work.txt", "changed\n")
+			h.wantPlainStatusClean()
+		}},
+		"a skip-worktree file": {change: func(h *checkHook) {
+			h.git("update-index", "--skip-worktree", "work.txt")
+			h.write("work.txt", "changed\n")
+			h.wantPlainStatusClean()
+		}},
+		"a different check command": {change: func(h *checkHook) { h.command += " other" }},
+		"a different go version": {change: func(h *checkHook) {
+			h.control("go-version", "go version go2.0.0 test/test")
+		}},
+		"a different go env": {change: func(h *checkHook) {
+			h.control("go-env", "-tags=x\ntestos\ntestarch\n1")
+		}},
+		"git status failing": {change: func(h *checkHook) { h.control("git-fail", "--untracked-files=all") }},
+		"git ls-files failing on untracked files": {change: func(h *checkHook) {
+			h.control("git-fail", "--exclude-per-directory")
+		}},
+		"git ls-files failing on untracked .gitignore files": {change: func(h *checkHook) {
+			h.control("git-fail", "--glob-pathspecs")
+		}},
+		"git ls-files failing on index flags": {change: func(h *checkHook) { h.control("git-fail", "ls-files -v") }},
+		"an emptied record": {change: func(h *checkHook) {
+			if err := os.Truncate(h.recordPath(), 0); err != nil {
+				h.t.Fatal(err)
+			}
+		}},
+		"a cut record": {change: func(h *checkHook) {
+			info, err := os.Stat(h.recordPath())
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			if err := os.Truncate(h.recordPath(), info.Size()-2); err != nil {
+				h.t.Fatal(err)
+			}
+		}},
+		"a record of garbage": {change: func(h *checkHook) {
+			if err := os.WriteFile(h.recordPath(), []byte("\x00garbage\n"), 0o644); err != nil {
+				h.t.Fatal(err)
+			}
+		}},
+		"a removed record": {change: func(h *checkHook) {
+			if err := os.Remove(h.recordPath()); err != nil {
+				h.t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCheckHook(t)
+			if tc.before != nil {
+				tc.before(h)
+			}
+			h.recordPass()
+			tc.change(h)
+			h.wantRun("the stop after " + name)
+		})
+	}
+}
+
+// A failure takes the commit's record with it, whatever it was recorded under.
+// Each case fails the check on the recorded commit in a state the record does
+// not match, goes back to the recorded state, and wants the check to run.
+func TestCheckScriptFailureRemovesTheRecord(t *testing.T) {
+	type step = func(h *checkHook)
+	for name, tc := range map[string]struct{ change, restore step }{
+		"with a dirty tree": {
+			func(h *checkHook) { h.write("new.txt", "new\n") },
+			func(h *checkHook) { h.remove("new.txt") },
+		},
+		"under another command": {
+			func(h *checkHook) { h.command += " other" },
+			func(h *checkHook) { h.command = strings.TrimSuffix(h.command, " other") },
+		},
+		"under another go version": {
+			func(h *checkHook) { h.control("go-version", "go version go2.0.0 test/test") },
+			func(h *checkHook) { h.control("go-version", "go version go1.0.0 test/test") },
+		},
+		"with no go that works": {
+			func(h *checkHook) { h.control("go-fail", "version") },
+			func(h *checkHook) { h.clear("go-fail") },
+		},
+		"after the check moved HEAD": {
+			func(h *checkHook) {
+				h.write("new.txt", "new\n")
+				h.control("during", "git commit -q --allow-empty -m during\n")
+			},
+			func(h *checkHook) {
+				h.clear("during")
+				h.remove("new.txt")
+				h.git("checkout", "-q", "--detach", "HEAD~1")
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCheckHook(t)
+			h.recordPass()
+			tc.change(h)
+			h.control("fail", "")
+			h.wantFail("the failing stop", "1")
+			h.clear("fail")
+			tc.restore(h)
+			h.wantRun("the stop back in the recorded state")
+			h.wantSkip("the stop after the new pass")
+		})
+	}
+}
+
+func TestCheckScriptGivingUpRecordsNothing(t *testing.T) {
+	h := newCheckHook(t)
+	h.control("fail", "")
+	for _, attempt := range []string{"1", "2", "3"} {
+		h.wantFail("attempt "+attempt, attempt)
+	}
+	h.wantStop("the give-up stop", 0, true,
+		"check still failing: `"+h.command+"` — limit of 3 attempts reached; stopping so the user can look.\n")
+	h.wantNoRecords()
+	h.clear("fail")
+	h.wantRun("the stop after giving up")
+}
+
+func TestCheckScriptDoesNotRecordWhenSomethingChangesDuringTheCheck(t *testing.T) {
+	t.Run("a file made", func(t *testing.T) {
+		h := newCheckHook(t)
+		h.control("during", "echo new >new.txt\n")
+		h.wantRun("the stop that makes a file")
+		h.clear("during")
+		h.remove("new.txt")
+		h.wantRun("the stop after the file is gone")
+		h.wantSkip("the stop after a pass that made no file")
+	})
+	t.Run("a file removed", func(t *testing.T) {
+		h := newCheckHook(t)
+		h.write("new.txt", "new\n")
+		h.control("during", "unlink new.txt\n")
+		h.wantRun("the stop that began dirty")
+		h.clear("during")
+		h.wantRun("the stop after a pass that began dirty")
+		h.wantSkip("the stop after a pass that was clean throughout")
+	})
+	t.Run("a commit made", func(t *testing.T) {
+		h := newCheckHook(t)
+		first := h.git("rev-parse", "HEAD")
+		h.control("during", "git commit -q --allow-empty -m during\n")
+		h.wantRun("the stop that makes a commit")
+		h.clear("during")
+		if h.git("rev-parse", "HEAD") == first {
+			t.Fatal("premise: the check should have moved HEAD")
+		}
+		h.wantRun("the stop on the new commit")
+		h.git("checkout", "-q", "--detach", first)
+		h.wantRun("the stop back on the original commit")
+	})
+	t.Run("the go version", func(t *testing.T) {
+		h := newCheckHook(t)
+		h.control("during", "echo go version go2.0.0 test/test >'"+h.ctl+"/go-version'\n")
+		h.wantRun("the stop that changes go")
+		h.wantNoRecords()
+	})
+}
+
+func TestCheckScriptNeverSkipsWithoutAWorkingGo(t *testing.T) {
+	for name, breakGo := range map[string]func(h *checkHook){
+		"go version fails":          func(h *checkHook) { h.control("go-fail", "version") },
+		"go env fails":              func(h *checkHook) { h.control("go-fail", "env") },
+		"go version prints nothing": func(h *checkHook) { h.control("go-version", "") },
+		"go env prints nothing":     func(h *checkHook) { h.control("go-env", "") },
+	} {
+		t.Run(name+", from the start", func(t *testing.T) {
+			h := newCheckHook(t)
+			breakGo(h)
+			h.wantRun("the first stop")
+			h.wantRun("the second stop")
+			h.wantNoRecords()
+		})
+		t.Run(name+", after a recorded pass", func(t *testing.T) {
+			h := newCheckHook(t)
+			h.recordPass()
+			breakGo(h)
+			h.wantRun("the stop without go")
+		})
+	}
+}
+
+// A record that cannot be written or removed costs a run of the check, and
+// nothing else: the exit code and stderr are those of a hook without records.
+func TestCheckScriptSurvivesAnUnusableRecordPath(t *testing.T) {
+	for name, block := range map[string]func(h *checkHook){
+		"a file where the directory goes": func(h *checkHook) {
+			h.write(".git/oh-my-graph-check", "in the way\n")
+		},
+		"a directory where the record goes": func(h *checkHook) {
+			if err := os.MkdirAll(h.recordPath(), 0o755); err != nil {
+				h.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCheckHook(t)
+			block(h)
+			h.wantRun("the first stop")
+			h.wantRun("the second stop")
+			if left, err := os.ReadDir(h.recordPath()); err == nil && len(left) != 0 {
+				t.Errorf("a record was moved inside the directory: %v", left)
+			}
+			h.control("fail", "")
+			h.wantFail("a failing stop", "1")
+		})
+	}
+}
+
+const lockFailure = "acceptance-lock check failed (attempt 1 of 3): acceptance tests are locked and must be restored to their state at the merge base with origin/main. Changed locked paths:\n  " + lockedFile + "\n"
+
+// The tree is clean and the commit has a valid record, so only the order of the
+// two steps makes this fail: the lock is checked before the skip.
+func TestCheckScriptLockFailsACommitWithARecordedPass(t *testing.T) {
+	h := newCheckHook(t)
+	h.write(lockedFile, "package changed\n")
+	h.commit("change the locked file")
+	base := h.git("rev-parse", "refs/remotes/origin/main")
+	h.git("update-ref", "-d", "refs/remotes/origin/main")
+	const note = "note: acceptance-lock check skipped: no merge base with origin/main.\n"
+	h.wantStop("the first stop, with no lock to check", 0, true, note)
+	h.wantStop("the second stop, with no lock to check", 0, false, note)
+
+	h.git("update-ref", "refs/remotes/origin/main", base)
+	h.wantStop("the stop with the lock broken", 2, false, lockFailure)
+}
+
+func TestCheckScriptSkipClearsTheAttemptCounter(t *testing.T) {
+	h := newCheckHook(t)
+	h.recordPass()
+	// A lock failure counts an attempt and leaves the record alone.
+	h.write(lockedFile, "package changed\n")
+	h.wantStop("the stop with the lock broken", 2, false, lockFailure)
+	counter := filepath.Join(h.ctl, "oh-my-graph-check", "s1.count")
+	if _, err := os.Stat(counter); err != nil {
+		t.Fatalf("premise: the lock failure should have counted an attempt: %v", err)
+	}
+	h.write(lockedFile, "package x\n")
+	h.wantSkip("the stop with the lock restored")
+	if _, err := os.Stat(counter); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the skip left the attempt counter behind (stat: %v)", err)
+	}
+}
