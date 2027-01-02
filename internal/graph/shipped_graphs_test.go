@@ -999,16 +999,18 @@ func TestVerifyStepsAreSingleGrantedCommands(t *testing.T) {
 	}
 }
 
-// grantAdmits reports whether any `Bash(<prefix> *)` grant covers command by
-// plain prefix — the reading dontAsk gives a single, non-compound command.
+// grantAdmits reports whether any `Bash(...)` grant covers command — the
+// reading dontAsk gives a single, non-compound command. A `*` is any text, and
+// a rule without one admits exactly the command it spells.
 func grantAdmits(tools []string, command string) bool {
 	for _, tool := range tools {
 		inner, ok := strings.CutPrefix(tool, "Bash(")
 		if !ok {
 			continue
 		}
-		prefix, ok := strings.CutSuffix(strings.TrimSuffix(inner, ")"), " *")
-		if ok && strings.HasPrefix(command, prefix+" ") {
+		pattern := regexp.QuoteMeta(strings.TrimSuffix(inner, ")"))
+		pattern = "(?s)^" + strings.ReplaceAll(pattern, `\*`, ".*") + "$"
+		if regexp.MustCompile(pattern).MatchString(command) {
 			return true
 		}
 	}
@@ -1053,8 +1055,8 @@ func splicedNodes(t *testing.T, fragment, local string) []Node {
 }
 
 // assertPromptStatesBashGrant fails unless every program n's `Bash(<p> *)`
-// grants admit is named in n's prompt as `p`, and the prompt says what to do
-// after a denial. That is #294's rule for a dontAsk node: an unmatched call is
+// grants admit is named in n's prompt as `p`, every rule without a wildcard is
+// named as its whole command, and the prompt says what to do after a denial. That is #294's rule for a dontAsk node: an unmatched call is
 // denied rather than asked about, so a node that does not know which commands
 // it holds stops at its first denial instead of reaching for one it does hold.
 func assertPromptStatesBashGrant(t *testing.T, n Node) {
@@ -1067,9 +1069,12 @@ func assertPromptStatesBashGrant(t *testing.T, n Node) {
 		if !ok {
 			continue
 		}
-		program, _, _ := strings.Cut(strings.TrimSuffix(inner, ")"), " ")
-		if !strings.Contains(n.Prompt, "`"+program+"`") {
-			t.Errorf("%s holds %s but its prompt never names `%s` — under dontAsk it cannot guess which command survives", n.ID, tool, program)
+		name := strings.TrimSuffix(inner, ")")
+		if strings.Contains(name, "*") {
+			name, _, _ = strings.Cut(name, " ")
+		}
+		if !strings.Contains(n.Prompt, "`"+name+"`") {
+			t.Errorf("%s holds %s but its prompt never names `%s` — under dontAsk it cannot guess which command survives", n.ID, tool, name)
 		}
 	}
 	flat := strings.Join(strings.Fields(n.Prompt), " ")
@@ -1124,13 +1129,16 @@ const prBodyFile = ".omg-pr-body.md"
 // `--body-file` needed a file the node could not write. So the grant gains a
 // write to exactly one path, the prompt names that path and the `gh` command
 // that reads it, and the grant stays publish-never-fix: no unscoped Edit or
-// Write.
+// Write. The node deletes the file once the PR is open, under a rule that
+// admits that one `rm` and no other.
 func TestPRPublishPassesItsBodyThroughAGrantedFile(t *testing.T) {
 	prs := splicedNodes(t, "pr-publish", "")
 	if len(prs) == 0 {
 		t.Fatal("no shipped template cites pr-publish — this test asserts nothing")
 	}
 	const create = "gh pr create --title '<one line>' --body-file " + prBodyFile
+	const remove = "rm -f " + prBodyFile
+	otherRemovals := []string{"rm -f other.txt", remove + " other.txt", "rm -rf ."}
 	for _, n := range prs {
 		assertPromptStatesBashGrant(t, n)
 		bodyGrant := "Edit(./" + prBodyFile + ")"
@@ -1153,13 +1161,28 @@ func TestPRPublishPassesItsBodyThroughAGrantedFile(t *testing.T) {
 		}
 		// Left untracked, the body file makes `git worktree remove` (no
 		// --force) refuse, so a published backlog-batch lane is kept on disk
-		// as if it held uncommitted work.
-		const clean = "git clean -f -- " + prBodyFile
-		if !strings.Contains(n.Prompt, "`"+clean+"`") {
-			t.Errorf("%s's prompt never names `%s` — the body file outlives the PR and blocks worktree cleanup", n.ID, clean)
+		// as if it held uncommitted work. The step is not `git clean`: a
+		// repository whose settings deny that refuses it, and the file stays.
+		if !strings.Contains(strings.Join(strings.Fields(n.Prompt), " "), "Once the PR is open, delete the file with `"+remove+"`, spelled exactly so and as its own call") {
+			t.Errorf("%s's delete step never names `%s` — the body file outlives the PR and blocks worktree cleanup", n.ID, remove)
 		}
-		if !grantAdmits(n.AllowedTools, clean) {
-			t.Errorf("%s's grant %v does not admit %q", n.ID, n.AllowedTools, clean)
+		if rule := "Bash(" + remove + ")"; !slices.Contains(n.AllowedTools, rule) {
+			t.Errorf("%s's grant %v has no %s — the delete it is told to run would be denied", n.ID, n.AllowedTools, rule)
+		}
+		if !grantAdmits(n.AllowedTools, remove) {
+			t.Errorf("%s's grant %v does not admit %q", n.ID, n.AllowedTools, remove)
+		}
+		for _, command := range otherRemovals {
+			if grantAdmits(n.AllowedTools, command) {
+				t.Errorf("%s's grant %v admits %q — it may delete its body file and nothing else", n.ID, n.AllowedTools, command)
+			}
+		}
+	}
+
+	// The loop above must be able to fail: each wider rule admits one of them.
+	for _, wider := range []string{"Bash(rm *)", "Bash(rm -f *)", "Bash(" + remove + "*)"} {
+		if !slices.ContainsFunc(otherRemovals, func(command string) bool { return grantAdmits([]string{wider}, command) }) {
+			t.Errorf("%s admits none of %q, so widening the grant to it would go unseen", wider, otherRemovals)
 		}
 	}
 }

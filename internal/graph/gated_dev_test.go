@@ -27,8 +27,9 @@ const (
 )
 
 // gatedDevPRGrant is pr's whole grant: push and open, and no tool that
-// commits, amends or rebases after check-head has passed.
-var gatedDevPRGrant = []string{"Read", "Bash(git push *)", "Bash(gh pr create *)", "Bash(gh pr view *)", "Bash(git status*)", "Bash(git log*)", "Edit(./.omg-pr-body.md)"}
+// commits, amends or rebases after check-head has passed. Its one `rm` is the
+// exact command that deletes the body file.
+var gatedDevPRGrant = []string{"Read", "Bash(git push *)", "Bash(gh pr create *)", "Bash(gh pr view *)", "Bash(git status*)", "Bash(git log*)", "Bash(rm -f .omg-pr-body.md)", "Edit(./.omg-pr-body.md)"}
 
 // shippedGraphPath is graphs/<name> in the checkout, the path `run` is given.
 func shippedGraphPath(name string) string {
@@ -308,6 +309,37 @@ func TestGatedDevPRHoldsNoCommitGrant_345(t *testing.T) {
 			if grantAllows(entry, command) {
 				t.Errorf("pr's grant %q would allow %q", entry, command)
 			}
+		}
+	}
+}
+
+// TestGatedDevPRDeletesOnlyItsBodyFile_294: pr's prompt names the exact command
+// that deletes the body file, its grant admits that command, and its grant
+// admits no other rm.
+func TestGatedDevPRDeletesOnlyItsBodyFile_294(t *testing.T) {
+	const remove = "rm -f .omg-pr-body.md"
+	otherRemovals := []string{"rm -f other.txt", remove + " other.txt", "rm -rf ."}
+	admits := func(grant []string, command string) bool {
+		return slices.ContainsFunc(grant, func(entry string) bool { return grantAllows(entry, command) })
+	}
+
+	pr := gatedDevNode(t, loadGatedDev(t).Graph, "pr")
+	if !strings.Contains(strings.Join(strings.Fields(pr.Prompt), " "), "Once the PR is open, delete the file with `"+remove+"`, spelled exactly so and as its own call") {
+		t.Errorf("pr's delete step never names `%s`, so the body file is still there when the node stops", remove)
+	}
+	if !admits(pr.AllowedTools, remove) {
+		t.Errorf("pr's grant %v does not admit %q", pr.AllowedTools, remove)
+	}
+	for _, command := range otherRemovals {
+		if admits(pr.AllowedTools, command) {
+			t.Errorf("pr's grant %v admits %q; it may delete its body file and nothing else", pr.AllowedTools, command)
+		}
+	}
+
+	// The loop above must be able to fail: each wider rule admits one of them.
+	for _, wider := range []string{"Bash(rm *)", "Bash(rm -f *)", "Bash(" + remove + "*)"} {
+		if !slices.ContainsFunc(otherRemovals, func(command string) bool { return grantAllows(wider, command) }) {
+			t.Errorf("%s admits none of %q, so widening the grant to it would go unseen", wider, otherRemovals)
 		}
 	}
 }

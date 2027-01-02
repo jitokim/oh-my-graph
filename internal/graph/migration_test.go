@@ -69,7 +69,8 @@ var migratedTemplates = map[string]map[string][]string{
 		// file for the reason divergedSinceMigration records below.
 		// allowed_tools joined later (#294): the grant gained a write to
 		// exactly one path, the PR body file, because under dontAsk the
-		// node had no permitted way to pass a body.
+		// node had no permitted way to pass a body, and the one exact `rm`
+		// that deletes that file.
 		// depends_on is #293's: `pr` now waits on `review-verdict` (see
 		// addedSinceMigration) instead of on the two reviews directly, so a
 		// FINDINGS: re-runs dev rather than reaching the PR.
@@ -82,7 +83,7 @@ var migratedTemplates = map[string]map[string][]string{
 		"e2e":             {"prompt", "allowed_tools", "success_check.result_matches", "timeout"},
 		"review-security": {"prompt", "allowed_tools", "success_check.result_matches"}, // gains Bash(git log*); gains the FINDINGS:/CLEAN verdict
 		"review-style":    {"prompt", "allowed_tools", "success_check.result_matches"}, // gains Bash(git log*); gains the FINDINGS:/CLEAN verdict
-		"pr":              {"prompt", "allowed_tools", "success_check.result_matches"}, // onto pr-publish; gains the PR-body-file write (#294) — see self-dev's note
+		"pr":              {"prompt", "allowed_tools", "success_check.result_matches"}, // onto pr-publish; gains the PR-body-file write and delete (#294) — see self-dev's note
 	},
 }
 
